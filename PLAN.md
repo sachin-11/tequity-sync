@@ -54,7 +54,13 @@ Riskiest subproblems (first guess, to be confirmed in step 3): same-field confli
   - Why: it follows directly from the ordering rule: time decides, one current value plus history.
   - Weakness (author's own): the earlier user's edit is overwritten without warning. Mitigation: on the next read the field shows that someone else changed it before, and history keeps both edits. (Visual UI is out of scope, so this is a data flag, not a screen.)
   - Note: "send only the current value" holds for edits not yet sent. An edit already sent to Salesforce stays sent; the later edit follows as a second call.
-- Still open: portal actor.
+- Actor: keep `editedBy` exactly as the portal sends it. When we write to Salesforce, store the actor "sync-service" separately. History reads: "Ravi changed it in the portal; sync-service wrote it to Salesforce".
+  - Rejected: `editedBy` only. It gives no way to recognise our own echo.
+  - Why: loop prevention gets easy. A Salesforce webhook with `changedBy = sync-service` is our own write, so it is not written back to the portal.
+  - Assumption (not in the brief): we write to Salesforce as one fixed integration user.
+  - Fallback if wrong (author's): another echo check in section 9, for example a sync ID sent with every write.
+  - Hole found in review, to test in section 9: if Salesforce automation changes another field because of our write, that webhook may also carry `changedBy = sync-service` and would be dropped as an echo although it is a real change. Not in the brief whether this can happen; mark as assumption.
+- Step 2 decisions are all made. Next: write DESIGN.md section 1 from them.
 
 ## Notes carried to later sections (author's instructions)
 - Section 10, merge: write the assumption "edits in 6 hours land on few unique records, because people change the same record again and again". State that the benefit of merging depends on it, and that in the worst case (all different records) merging saves nothing.
@@ -63,8 +69,8 @@ Riskiest subproblems (first guess, to be confirmed in step 3): same-field confli
 - Section 5: behaviour when a full record arrives instead of changed fields.
 
 ## Progress
-- [ ] Step 0
-- [ ] Step 1
+- [x] Step 0
+- [x] Step 1
 - [ ] Step 2
 - [ ] Step 3
 - [ ] Step 4
