@@ -20,7 +20,7 @@ assumption made by the author, not a fact about Salesforce. "If wrong" says what
 |---|------------|--------|----------|
 | A3 | A webhook carries only the fields that changed (`changedFields`), not the whole record. | Conflicts are decided per field. A full record would carry an old value of a field that the other side changed meanwhile, and overwrite it. | If a full record arrives, compare each field with `lastSalesforceValue` (the last value we know Salesforce holds, kept in `field_version`) and treat only the fields that differ as changed (section 5). Comparing with our own current value was rejected: a newer portal edit that Salesforce has not received yet would look like a change on the Salesforce side, and the old value would overwrite it. If Salesforce can never send a partial change, every webhook costs one read of `field_version`. When `lastSalesforceValue` is updated: section 6.7. |
 | A4 | Salesforce lets us query records modified since a given time. | Without it, a missed webhook can only be found by scanning all 5,000,000 records: 5,000,000 / 100 per s = 50,000 s, about 14 h of the whole budget. | Missed webhooks cannot be recovered cheaply and some fields stay out of sync. The fallback is not yet proven: see open point O1. |
-| A5 | We write to Salesforce as one fixed integration user. We store that actor as `sync-service`. A webhook with `changedBy = sync-service` is our own write and is not written back to the portal. | It is the simplest way to stop echoes (section 9). | We need another echo check, for example a sync ID sent with every write. See also open point O4. |
+| A5 | We write to Salesforce as one fixed integration user. We store that actor as `sync-service`. A webhook is our own echo only if `changedBy = sync-service` **and** it matches a write we sent: same record, same field, same value (5.2, section 9). Otherwise it is applied as a real change. | The actor alone is not enough: Salesforce automation started by our write may also run as `sync-service`, and what it changes is real. | If the integration user is not fixed, the actor test fails and every echo is applied as a real change. If Salesforce changes the value we send (O8), the match fails in the same way. A sync ID sent with every write would be another check. See also open point O4. |
 | A8 | The portal is ours to change: its save path writes the edit and an outbox row in one Postgres transaction. The portal and the sync service use the same Postgres database. | This is the only way to be sure no saved edit is missing from the queue. | If the portal cannot be changed, outbox rows must be created by a database trigger on the portal tables. If it is a different database, the one-transaction guarantee is lost and a missed edit needs the reconcile job (section 10). |
 | A9 | Portal IDs and Salesforce IDs stay different. We keep our own mapping table `portalId <-> salesforceId`. After a create, the ID Salesforce returns is written to it. A webhook that creates a record is stored once, because `salesforceId` is unique in the mapping table. | A shared key would need a new field in Salesforce, and the brief says Salesforce cannot be changed. | A lost reply to a create leaves us not knowing the new ID. See A10. |
 | A10 | If the reply to a create is lost, the outbox row is marked `unknown`. Before any retry we ask Salesforce whether a record created by `sync-service` in that time window has matching fields. If it exists, its ID goes into the mapping table. If not, the create is retried. This applies to creates only. An update is simply repeated, because writing the same value again changes nothing. | We cannot delete Salesforce records (out of scope), so a duplicate would stay for ever. | Depends on A4 (the query works) and A5 (we write as `sync-service`). The extra queries count against the 90/s budget. If either assumption fails, a lost create can only be retried blindly and may duplicate. See open point O5. |
@@ -52,7 +52,7 @@ Note on A7: "send only the current value" applies to edits not yet sent. An edit
 - **O1. Fallback for A4.** The idea of a full compare scan in a quiet hour does not fit: about 14 h at 100 req/s. It would only work if one request can read many records, which the brief does not say. To settle in section 10.
 - **O8. Lost-create matching assumes Salesforce stores values as we sent them.** If Salesforce changes a value (for example the format of a phone number), the lookup in 6.5 finds no match and the create is sent again: a duplicate. Not in the brief. The safety net in 6.5 (step 7) would call a person.
 - **O3. Sharing the 30/s.** The 30 req/s left after live traffic is shared by the backlog drain and the reconcile job. The split is not decided (section 10).
-- **O4. Echo hole.** If Salesforce automation changes another field because of our write, that webhook may also say `changedBy = sync-service` and be dropped as an echo although it is a real change. Not in the brief whether this can happen. To test in section 9.
+- **O4. Automation that writes the same value (weakness of the echo rule).** If Salesforce automation writes exactly the value we just sent, to the same field, as `sync-service`, it looks like our echo and is dropped. The author considers this rare. It is mostly harmless: the portal already holds that value, because we sent it. What is lost is one `history` row for the Salesforce-side change. Whether such automation exists is not in the brief. To describe in section 9.
 - **O5. Matching after a lost create (A10).** Two `unknown` creates with identical fields in the same time window cannot be told apart by fields. One found record could be linked to the wrong portal ID, and later updates of the two portal records would go to the wrong Salesforce records. Rule to write in section 6: one found record is linked to at most one `unknown` row, taken in the order the creates were attempted (not proven correct). Whether the webhook of a created record can help match it (it carries the Salesforce ID and `changedBy = sync-service`) is to be checked in section 9.
 
 ## 2. Systems and interfaces
@@ -117,7 +117,7 @@ All tables are in the one Postgres database (A8).
 | `history` | One row per field change, including changes that lost (A6, A7). Never updated, never deleted. | see below |
 | `id_map` | `portalId <-> salesforceId` (A9). | `portalId`, `salesforceId`, `objectType`. Both IDs are unique. |
 | `inbox` | Webhooks as received, one row each. | `eventId` (unique), `salesforceId`, `objectType`, `changedFields` (with values), `occurredAt`, `changedBy`, `storedAt`, `status` (`new`, `waiting`, `applied`, `ignored`), `waitingSince`, `nextAttemptAt`, `appliedAt` |
-| `outbox` | Calls waiting to go to Salesforce. | `outboxId`, `portalId`, `objectType`, `operation` (`create` or `update`), `kind` (`edit` or `correction`, 6.6), `changedFields` (with values), `receivedAt`, `actor`, `status` (`pending`, `sent`, `unknown`, `failed`, `cancelled`), `attempts`, `attemptedAt`, `nextAttemptAt`, `sentAt`, `lastError` |
+| `outbox` | Calls waiting to go to Salesforce. | `outboxId`, `portalId`, `objectType`, `operation` (`create` or `update`), `kind` (`edit` or `correction`, 6.6), `changedFields` (with values), `receivedAt`, `actor`, `status` (`pending`, `sent`, `unknown`, `failed`, `cancelled`), `attempts`, `attemptedAt`, `nextAttemptAt`, `sentAt`, `echoSeenAt` (5.2), `lastError` |
 
 `status = unknown` is the lost-reply case of a create (A10).
 
@@ -152,7 +152,7 @@ The brief gives 5 million records and nothing else. The rest is assumed.
 
 History grows for ever. Quiet hour: 5/s x 86,400 s = 432,000 edits a day, x 1.5 = 648,000 rows, about 0.1 GB a day. Worst case, peak all day: 150/s x 86,400 s = 12,960,000 edits, x 1.5 = 19,440,000 rows, about 2.9 GB a day (150 bytes a row). Real use is between the two. One Postgres handles this size. If the worst case were real, `history` would be split by month so old months can be moved, which does not change how the design works.
 
-Old `inbox` rows may be removed after a retention time (assumed 7 days). Duplicate webhooks are still safe after that because of `eventKey`.
+Old `inbox` rows may be removed after a retention time (assumed 7 days). Duplicate webhooks are still safe after that because of `eventKey`. `outbox` rows with status `sent` are also kept 7 days (assumption), because the echo check (5.2) matches webhooks against them. A webhook that arrives late after an outage still has an `occurredAt` close to our `sentAt`, so 7 days is far more than needed.
 
 ## 5. Inbound path (Salesforce to portal)
 
@@ -170,7 +170,7 @@ The inbox loop (section 2) looks for rows that are `new`, or `waiting` with `nex
 
 For one row:
 
-1. **Echo check.** If `changedBy` is `sync-service`, the row is marked `ignored` and nothing else happens (section 9, with hole O4).
+1. **Echo check, field by field.** Only if `changedBy` is `sync-service`. A field is our echo if it matches a write we sent: an `outbox` row with status `sent` (or still in flight; the apply waits for the row lock, as in 6.6) for the same record, whose `changedFields` has the same field with the same value, whose `echoSeenAt` is empty, and with `occurredAt` between `sentAt` minus 2 s and `sentAt` plus 60 s (assumption). A match sets `echoSeenAt`, so one write explains only one webhook, and the field is dropped. The fields that do not match are applied as real changes in the next steps. If all fields were dropped, the row is marked `ignored` and nothing else happens. A `sync-service` webhook that matches nothing is a real change. More in section 9 (weakness: O4).
 2. **Find the record.** Look up `salesforceId` in `id_map`.
    - Known: go on.
    - Unknown and `changedFields` lists every field of the object (A13): it is a **create**. Insert the portal record, one `field_version` row per field, one `history` row per field (`previousValueSeen` empty, outcome `applied`), and the `id_map` row. `salesforceId` is unique in `id_map`, so a second worker cannot create it twice.
@@ -246,7 +246,7 @@ If the transaction fails, nothing is saved. An edit can never exist without its 
 
 - **One sender at a time.** The outbound loop runs under a Postgres advisory lock. A second worker waits and takes over if the first stops. Reason: a rate limit kept per process would add up to more than 90/s with two senders.
 - **One token bucket of 90/s** (A2). Every request to Salesforce takes a token: updates, creates, the lookups of 6.5 and the reconcile reads. Live sends take tokens first. What is left goes to the lookups and the reconcile job (split: O3).
-- **Order.** Rows are taken by `receivedAt`. Only one call per record is in flight. The next row of the same record waits for the answer, because two calls for one record sent together can swap in Salesforce. A row for a record whose create is still `pending` or `unknown` waits too (it needs the Salesforce ID). Different records go in parallel, up to 20 calls in flight (assumption).
+- **Order.** Rows are taken by `receivedAt`. Only one call per record is in flight. The next row of the same record waits for the answer, because two calls for one record sent together can swap in Salesforce. A row for a record whose create is still `pending` or `unknown` waits too (it needs the Salesforce ID). Different records go in parallel, up to 100 calls in flight (6.9). One record is limited to one call at a time, so a record with many pending rows drains at about 1 / reply time (about 3 calls/s); merging (section 10) matters most for such records.
 - **Merging.** Several `pending` rows of one record can be merged before sending. That is in section 10 and touches only rows that are still `pending`.
 - **On success (2xx).** The row becomes `sent` with `sentAt`. For a create, the ID in the reply goes into `id_map` in the same transaction. `lastSalesforceValue` and `lastSalesforceTime` of the sent fields are updated as in 6.7.
 
@@ -284,7 +284,7 @@ Lookups use the same 90/s bucket and depend on A4 and A5.
 
 **The problem.** We cannot see the Salesforce value before we write. Example: Salesforce edit at 10:00:05, portal edit at 10:00:00, and we send the portal edit at 10:00:08, before the 10:00:05 webhook has reached us. Salesforce now holds the portal value. When the webhook arrives, the rule says Salesforce wins (its time is later), and the portal takes the Salesforce value. Without a fix the two sides end different, with no error.
 
-**The rule (author's decision).** When a Salesforce change wins over a portal change for a field (5.3), look at the `outbox` row of that portal change:
+**The rule (author's decision).** When a Salesforce change wins over a portal change for a field (5.3), look at the `outbox` row of that portal change (only rows with `kind = edit`; a correction row is never looked at, so a correction can never start a loop, even if its echo is not recognised):
 
 | State of the portal change | What happens |
 |----------------------------|--------------|
@@ -320,13 +320,27 @@ Poll at most 1 s, then send at once if a token is free. At the portal peak of 60
 
 | Number | Value |
 |--------|-------|
-| Calls in flight | 20 |
+| Reply time of Salesforce, typical | 0.3 s |
+| Call timeout (no reply by then counts as a lost reply) | 10 s |
+| Calls in flight, at most | 100 |
 | Pause after a 429 without a given time | 1 s |
 | Restart rate after a 429 | 45/s, +5/s every second |
 | Backoff for an update | 1 s, doubling, at most 60 s |
 | Outage detection | 5 failures in a row within 10 s, then one probe every 10 s |
 | Wait before the lookup of a lost create | 30 s |
 | Lookup window before `attemptedAt` | 60 s |
+| Echo match window | `sentAt` minus 2 s to `sentAt` plus 60 s |
+
+**How 90/s is reached.** The limit counts requests per second, not calls in flight. With calls in flight `N` and reply time `R`, we can send at most `N / R` requests per second.
+
+| Reply time | Calls in flight needed for 90/s (90 x R) | Most we can send with 100 in flight (100 / R) |
+|------------|------------------------------------------|-----------------------------------------------|
+| 0.3 s (typical, assumed) | 27 | 333/s |
+| 1 s | 90 | 100/s |
+| 1.11 s | 100 | 90/s |
+| 2 s | 180 | 50/s |
+
+So 100 calls in flight is enough for 90/s as long as the reply takes up to 1.1 s. At the portal peak of 60/s the reply may take up to 1.67 s (100 / 60). Beyond that we cannot send at the rate we are allowed, and the cap has to be raised. During the drain we send 30/s, which needs only 9 calls in flight at 0.3 s. A hanging Salesforce holds every call for the timeout of 10 s, so 100 calls in flight then give only 10/s until the outage detection of 6.4 stops the sending.
 
 ## 7. Both sides change the same record
 

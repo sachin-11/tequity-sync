@@ -93,6 +93,11 @@ Riskiest subproblems (first guess, to be confirmed in step 3): same-field confli
 - When `lastSalesforceValue` changes (step 5, closes O7): when a Salesforce webhook arrives (even if it lost the ordering) and when our write gets a 2xx; both only if the new time is later than `lastSalesforceTime` (new column in `field_version`). DESIGN.md 6.7, 5.3 and section 4 changed to match.
   - Rejected: change the value on every webhook with no time check (a late old webhook would set it back; the first draft of 5.3 did this, found by Claude).
   - Time of our own write: `sentAt`, chosen by Claude after the author asked which time to use. Reply time rejected (too late, treats a Salesforce edit just after our write as older). `sentAt` can be a little early; the correction write of 6.6 covers that case because it uses the same `sentAt`.
+- Echo rule (step 5, changes the actor decision): a webhook field is our echo only if `changedBy = sync-service` AND it matches a write we sent: same record, same field, same value. Otherwise it is applied as a real change. DESIGN.md A5, 5.2, O4.
+  - Rejected: actor alone (Salesforce automation started by our write may also run as `sync-service`, and what it changes is real; this was the O4 hole).
+  - Weakness (author's): automation that writes exactly the value we sent looks like an echo. Rare, and mostly harmless: the portal already holds that value; one history row of the Salesforce-side change is lost. Written in the doc.
+  - Added by Claude: matching is one-to-one (`echoSeenAt` on the outbox row), a match window of `sentAt` minus 2 s to plus 60 s (assumption), sent outbox rows kept 7 days, check per field so a webhook can be part echo and part real change.
+- Calls in flight (author asked to change the 20 in 6.9): reply time 0.3 s assumed, in flight at most 100, with the arithmetic `N / R` in the doc: 90/s needs 27 in flight at 0.3 s; 100 in flight is enough up to a 1.1 s reply; at the 60/s portal peak up to 1.67 s. Claude added: a call timeout of 10 s, and one record drains at about 3 calls/s because only one call per record is in flight, which is why merging matters.
 - Step 2 decisions are all made. Next: write DESIGN.md section 1 from them.
 
 ## Notes carried to later sections (author's instructions)
