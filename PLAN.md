@@ -90,7 +90,9 @@ Riskiest subproblems (first guess, to be confirmed in step 3): same-field confli
   - Rejected: read before every write (at the 60/s portal peak that adds 60 reads, 120/s in all, above the 90/s cap); do nothing and wait for reconcile (the sides stay different for long).
   - Why (author): both sides are equal again a few seconds later.
   - Added by Claude: the correction is only sent if `sentAt` is not more than 2 s before the Salesforce `occurredAt`; otherwise every Salesforce edit after a portal edit would cause a useless correction. A correction can be overwritten the same way, and the rule applies again.
-  - Still open: O7 (when `lastSalesforceValue` changes); the author has not answered yet.
+- When `lastSalesforceValue` changes (step 5, closes O7): when a Salesforce webhook arrives (even if it lost the ordering) and when our write gets a 2xx; both only if the new time is later than `lastSalesforceTime` (new column in `field_version`). DESIGN.md 6.7, 5.3 and section 4 changed to match.
+  - Rejected: change the value on every webhook with no time check (a late old webhook would set it back; the first draft of 5.3 did this, found by Claude).
+  - Time of our own write: `sentAt`, chosen by Claude after the author asked which time to use. Reply time rejected (too late, treats a Salesforce edit just after our write as older). `sentAt` can be a little early; the correction write of 6.6 covers that case because it uses the same `sentAt`.
 - Step 2 decisions are all made. Next: write DESIGN.md section 1 from them.
 
 ## Notes carried to later sections (author's instructions)

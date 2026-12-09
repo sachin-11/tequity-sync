@@ -18,7 +18,7 @@ assumption made by the author, not a fact about Salesforce. "If wrong" says what
 
 | # | Assumption | Reason | If wrong |
 |---|------------|--------|----------|
-| A3 | A webhook carries only the fields that changed (`changedFields`), not the whole record. | Conflicts are decided per field. A full record would carry an old value of a field that the other side changed meanwhile, and overwrite it. | If a full record arrives, compare each field with `lastSalesforceValue` (the last value we know Salesforce holds, kept in `field_version`) and treat only the fields that differ as changed (section 5). Comparing with our own current value was rejected: a newer portal edit that Salesforce has not received yet would look like a change on the Salesforce side, and the old value would overwrite it. If Salesforce can never send a partial change, every webhook costs one read of `field_version`. When `lastSalesforceValue` is updated: open point O7. |
+| A3 | A webhook carries only the fields that changed (`changedFields`), not the whole record. | Conflicts are decided per field. A full record would carry an old value of a field that the other side changed meanwhile, and overwrite it. | If a full record arrives, compare each field with `lastSalesforceValue` (the last value we know Salesforce holds, kept in `field_version`) and treat only the fields that differ as changed (section 5). Comparing with our own current value was rejected: a newer portal edit that Salesforce has not received yet would look like a change on the Salesforce side, and the old value would overwrite it. If Salesforce can never send a partial change, every webhook costs one read of `field_version`. When `lastSalesforceValue` is updated: section 6.7. |
 | A4 | Salesforce lets us query records modified since a given time. | Without it, a missed webhook can only be found by scanning all 5,000,000 records: 5,000,000 / 100 per s = 50,000 s, about 14 h of the whole budget. | Missed webhooks cannot be recovered cheaply and some fields stay out of sync. The fallback is not yet proven: see open point O1. |
 | A5 | We write to Salesforce as one fixed integration user. We store that actor as `sync-service`. A webhook with `changedBy = sync-service` is our own write and is not written back to the portal. | It is the simplest way to stop echoes (section 9). | We need another echo check, for example a sync ID sent with every write. See also open point O4. |
 | A8 | The portal is ours to change: its save path writes the edit and an outbox row in one Postgres transaction. The portal and the sync service use the same Postgres database. | This is the only way to be sure no saved edit is missing from the queue. | If the portal cannot be changed, outbox rows must be created by a database trigger on the portal tables. If it is a different database, the one-transaction guarantee is lost and a missed edit needs the reconcile job (section 10). |
@@ -50,7 +50,6 @@ Note on A7: "send only the current value" applies to edits not yet sent. An edit
 ### Open points (not decided, not claimed to work)
 
 - **O1. Fallback for A4.** The idea of a full compare scan in a quiet hour does not fit: about 14 h at 100 req/s. It would only work if one request can read many records, which the brief does not say. To settle in section 10.
-- **O7. When `lastSalesforceValue` changes.** Draft by Claude, not decided: (a) on every webhook value for that field, even when that change lost the ordering, because it tells us what Salesforce holds; (b) when a write of ours to Salesforce is confirmed, because its echo is dropped (A5). It can still be wrong for a few seconds: after our write overwrites a newer Salesforce edit, we believe Salesforce holds the value from the webhook while it holds ours, until the correction write of 6.6 arrives. To settle in sections 5 and 7.
 - **O8. Lost-create matching assumes Salesforce stores values as we sent them.** If Salesforce changes a value (for example the format of a phone number), the lookup in 6.5 finds no match and the create is sent again: a duplicate. Not in the brief. The safety net in 6.5 (step 7) would call a person.
 - **O3. Sharing the 30/s.** The 30 req/s left after live traffic is shared by the backlog drain and the reconcile job. The split is not decided (section 10).
 - **O4. Echo hole.** If Salesforce automation changes another field because of our write, that webhook may also say `changedBy = sync-service` and be dropped as an echo although it is a real change. Not in the brief whether this can happen. To test in section 9.
@@ -114,7 +113,7 @@ All tables are in the one Postgres database (A8).
 |-------|---------------|---------|
 | `customer` | Current values the portal reads. | `portalId`, `name`, `status`, `owner` |
 | `contact` | Current values the portal reads. | `portalId`, `fullName`, `phone`, `email`, `city`, `owner`, `customerPortalId` |
-| `field_version` | For each record and field, which edit made the current value current. Needed by the ordering rule (section 5). | `portalId`, `field`, `eventTime`, `source` (`portal` or `salesforce`), `actor`, `lastSalesforceValue` (A3). Key: `portalId` + `field`. |
+| `field_version` | For each record and field, which edit made the current value current. Needed by the ordering rule (section 5). | `portalId`, `field`, `eventTime`, `source` (`portal` or `salesforce`), `actor`, `lastSalesforceValue` and `lastSalesforceTime` (A3, 6.7). Key: `portalId` + `field`. |
 | `history` | One row per field change, including changes that lost (A6, A7). Never updated, never deleted. | see below |
 | `id_map` | `portalId <-> salesforceId` (A9). | `portalId`, `salesforceId`, `objectType`. Both IDs are unique. |
 | `inbox` | Webhooks as received, one row each. | `eventId` (unique), `salesforceId`, `objectType`, `changedFields` (with values), `occurredAt`, `changedBy`, `storedAt`, `status` (`new`, `waiting`, `applied`, `ignored`), `waitingSince`, `nextAttemptAt`, `appliedAt` |
@@ -194,8 +193,8 @@ For one field with new value `v` and time `t = occurredAt`, compare with the `fi
 | `t` equals `e` and `s` is `salesforce` | **superseded**: the stored change stays. Two Salesforce edits at the same instant cannot be ordered; this is a known limit. |
 | `t` is earlier than `e` | **superseded** |
 
-- **Applied:** the column in `customer` or `contact` gets `v`. `field_version` gets `eventTime = t`, `source = salesforce`, `actor = changedBy`, `lastSalesforceValue = v`. One `history` row with outcome `applied` and `previousValueSeen` = the value we had.
-- **Superseded:** the column does not change. One `history` row with outcome `superseded`. `lastSalesforceValue` is set to `v`, because the event still tells us what Salesforce holds (draft O7).
+- **Applied:** the column in `customer` or `contact` gets `v`. `field_version` gets `eventTime = t`, `source = salesforce`, `actor = changedBy`. `lastSalesforceValue` and `lastSalesforceTime` are set as in 6.7. One `history` row with outcome `applied` and `previousValueSeen` = the value we had.
+- **Superseded:** the column does not change. One `history` row with outcome `superseded`. `lastSalesforceValue` and `lastSalesforceTime` are set as in 6.7, because the event still tells us what Salesforce holds. They are not changed blindly: a late old event must not set them back (6.7).
 
 A change that was `applied` and later replaced by a newer one keeps its `applied` row. `superseded` only means "never became current".
 
@@ -230,7 +229,7 @@ Endpoint ack, then up to 1 s until the worker polls, then one transaction. A tra
 
 ## 6. Outbound path (portal to Salesforce)
 
-Draft for review. One part is not decided and is marked **open**: 6.7 (O7).
+Draft for review. All the numbers in 6.9 are assumptions of the author.
 
 ### 6.1 Portal save
 
@@ -249,7 +248,7 @@ If the transaction fails, nothing is saved. An edit can never exist without its 
 - **One token bucket of 90/s** (A2). Every request to Salesforce takes a token: updates, creates, the lookups of 6.5 and the reconcile reads. Live sends take tokens first. What is left goes to the lookups and the reconcile job (split: O3).
 - **Order.** Rows are taken by `receivedAt`. Only one call per record is in flight. The next row of the same record waits for the answer, because two calls for one record sent together can swap in Salesforce. A row for a record whose create is still `pending` or `unknown` waits too (it needs the Salesforce ID). Different records go in parallel, up to 20 calls in flight (assumption).
 - **Merging.** Several `pending` rows of one record can be merged before sending. That is in section 10 and touches only rows that are still `pending`.
-- **On success (2xx).** The row becomes `sent` with `sentAt`. For a create, the ID in the reply goes into `id_map` in the same transaction. `lastSalesforceValue` of the sent fields is updated (O7).
+- **On success (2xx).** The row becomes `sent` with `sentAt`. For a create, the ID in the reply goes into `id_map` in the same transaction. `lastSalesforceValue` and `lastSalesforceTime` of the sent fields are updated as in 6.7.
 
 ### 6.3 The 429 rule
 
@@ -300,12 +299,18 @@ Lookups use the same 90/s bucket and depend on A4 and A5.
 - A correction can be overwritten in the same way by a newer Salesforce edit made while it is in flight. The same rule then applies again, and each round needs a new Salesforce edit, so it ends when the edits stop.
 - Result: both sides hold the same value a few seconds after the late webhook.
 
-### 6.7 When `lastSalesforceValue` changes (O7) — open
+### 6.7 When `lastSalesforceValue` changes
 
-Draft, not yet decided by the author. The correction write of 6.6 keeps a wrong value short-lived, but does not remove the question:
+`field_version` keeps, for each field, the last value we know Salesforce holds (`lastSalesforceValue`) and the time of that knowledge (`lastSalesforceTime`). They change in two cases:
 
 - when a webhook brings a value for the field, even if that change lost the ordering (5.3);
 - when our write for that field gets a 2xx (6.2).
+
+In both cases the value is replaced only if the new time is later than `lastSalesforceTime`. Time used: for a webhook, `occurredAt`; for our write, `sentAt` (the time the call was started, the same time 6.6 uses). A late old webhook (for example `occurredAt` 10:00:05 after one with 10:00:09 has been seen) therefore does not set the value back.
+
+Why `sentAt` for our write: Salesforce applies the write somewhere between `sentAt` and the reply. The reply time would be too late and would treat a Salesforce edit made just after our write as older. `sentAt` can be a little too early; then a Salesforce edit made just before our write lands looks newer than it is. That is the case the correction write of 6.6 covers, because it uses the same `sentAt`. The clocks differ (A12): `sentAt` is our clock, `occurredAt` is Salesforce's.
+
+Until a correction arrives, the value can be wrong for a few seconds. That is accepted.
 
 ### 6.8 Time budget
 
