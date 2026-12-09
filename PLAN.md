@@ -72,6 +72,9 @@ Riskiest subproblems (first guess, to be confirmed in step 3): same-field confli
   - Rejected: a full snapshot of the record per edit. It can carry another field's old value, and it does not fit the field-level ordering rule and A3.
   - Why: ordering and A3 work per field, so history works per field. All values of one field and their times are visible directly; edits to different fields are separate rows, so nothing is overwritten.
   - Holes found in review, to settle before writing section 4: (1) an older event that loses must still be in history (a lost change is a lost edit), so a row needs a flag for "applied" or "superseded"; (2) `oldValue` is wrong if an older event arrives late and fits between two rows already stored; (3) `when` needs two times: when the edit happened (`occurredAt` / `receivedAt`) and when we stored it.
+- History holes settled (author): store `previousValueSeen` (value we had when applying) instead of `oldValue`; a losing edit stays in history with outcome `superseded`; each row has two times (event time and stored time).
+  - Rejected: compute the old value at read time. Every read needs a window query, and the result is derived, not the real record.
+  - Added by Claude: `eventKey` (event or edit ID plus field, unique) so a duplicate cannot create a second history row.
 - Step 2 decisions are all made. Next: write DESIGN.md section 1 from them.
 
 ## Notes carried to later sections (author's instructions)
@@ -85,7 +88,7 @@ Riskiest subproblems (first guess, to be confirmed in step 3): same-field confli
 - [x] Step 1
 - [x] Step 2
 - [x] Step 3
-- [ ] Step 4
+- [x] Step 4
 - [ ] Step 5
 - [ ] Step 6
 - [ ] Step 7

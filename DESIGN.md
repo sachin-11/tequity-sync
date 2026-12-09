@@ -1,6 +1,6 @@
 # Two-way sync: Salesforce and the finance/CS portal (Postgres)
 
-Status: work in progress. Sections 1 to 3 are written.
+Status: work in progress. Sections 1 to 4 are written.
 
 ## 1. Assumptions and questions
 
@@ -101,3 +101,52 @@ Riskiest first (the author chose same-field ordering as the riskiest part). No e
 | 5 | Endpoint | Last: it only validates and inserts, so it carries the least risk. | Valid webhook is stored and acked fast; a repeated `eventId` is stored once. |
 
 Every step is tested before the next starts. Steps 1 to 4 can be tested without the endpoint by inserting rows directly.
+
+## 4. Data stored
+
+All tables are in the one Postgres database (A8).
+
+| Table | What it holds | Columns |
+|-------|---------------|---------|
+| `customer` | Current values the portal reads. | `portalId`, `name`, `status`, `owner` |
+| `contact` | Current values the portal reads. | `portalId`, `fullName`, `phone`, `email`, `city`, `owner`, `customerPortalId` |
+| `field_version` | For each record and field, which edit made the current value current. Needed by the ordering rule (section 5). | `portalId`, `field`, `eventTime`, `source` (`portal` or `salesforce`), `actor`. Key: `portalId` + `field`. |
+| `history` | One row per field change, including changes that lost (A6, A7). Never updated, never deleted. | see below |
+| `id_map` | `portalId <-> salesforceId` (A9). | `portalId`, `salesforceId`, `objectType`. Both IDs are unique. |
+| `inbox` | Webhooks as received, one row each. | `eventId` (unique), `salesforceId`, `objectType`, `changedFields` (with values), `occurredAt`, `changedBy`, `storedAt`, `status` (`new`, `applied`, `ignored`), `appliedAt` |
+| `outbox` | Calls waiting to go to Salesforce. | `outboxId`, `portalId`, `objectType`, `operation` (`create` or `update`), `changedFields` (with values), `receivedAt`, `actor`, `status` (`pending`, `sent`, `unknown`), `attempts`, `nextAttemptAt` |
+
+`status = unknown` is the lost-reply case of a create (A10).
+
+### The history table
+
+One row per field change (author's decision). Columns: `portalId`, `field`, `newValue`, `previousValueSeen`, `actor`, `source`, `eventTime`, `storedAt`, `outcome`, `eventKey`.
+
+- **`previousValueSeen`** is the value we had for that field at the moment we applied the change. It is not the value that was current at the event's own time. If an older event arrives late, it is stored with the value we had then, and rows already stored are not changed. This is a record of what we saw, and nothing more.
+- **`outcome`** is `applied` (the change became the current value) or `superseded` (a later change was already current, so this one lost). A lost change stays in history, because losing a change is losing history.
+- **`eventTime`** is when the edit happened: `occurredAt` for Salesforce, `receivedAt` for the portal. **`storedAt`** is when we stored the row. They differ for late events.
+- **`eventKey`** (added by Claude, not in the author's list) is the `eventId` of a webhook, or an edit ID for a portal save, together with the field. It is unique. It makes a duplicate impossible even after old inbox rows are removed.
+
+Echo events (A5) are dropped before history. Whether they get an inbox row with a status of their own is settled in section 9.
+
+### Size
+
+The brief gives 5 million records and nothing else. The rest is assumed.
+
+| Assumption | Value |
+|------------|-------|
+| Split of the 5,000,000 records | 1,000,000 customers, 4,000,000 contacts (not in the brief) |
+| Fields changed per edit, on average | 1.5 |
+| Bytes per row, including indexes | rough estimates, shown below |
+
+| Table | Rows | Bytes per row | Size |
+|-------|------|---------------|------|
+| `customer` + `contact` | 5,000,000 | about 200 | about 1 GB |
+| `id_map` | 5,000,000 | about 100 | about 0.5 GB |
+| `field_version` | 1,000,000 x 3 + 4,000,000 x 6 = 27,000,000 | about 100 | about 2.7 GB |
+| Live data | | | about 4.2 GB |
+| `outbox` after a 6 h outage at peak (A1) | 1,296,000 | about 300 | about 0.4 GB |
+
+History grows for ever. Quiet hour: 5/s x 86,400 s = 432,000 edits a day, x 1.5 = 648,000 rows, about 0.1 GB a day. Worst case, peak all day: 150/s x 86,400 s = 12,960,000 edits, x 1.5 = 19,440,000 rows, about 2.9 GB a day (150 bytes a row). Real use is between the two. One Postgres handles this size. If the worst case were real, `history` would be split by month so old months can be moved, which does not change how the design works.
+
+Old `inbox` rows may be removed after a retention time (assumed 7 days). Duplicate webhooks are still safe after that because of `eventKey`.
