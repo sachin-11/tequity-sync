@@ -71,7 +71,7 @@ Riskiest subproblems (first guess, to be confirmed in step 3): same-field confli
 ## Progress
 - [x] Step 0
 - [x] Step 1
-- [ ] Step 2
+- [x] Step 2
 - [ ] Step 3
 - [ ] Step 4
 - [ ] Step 5
