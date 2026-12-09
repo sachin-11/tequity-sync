@@ -1,6 +1,6 @@
 # Two-way sync: Salesforce and the finance/CS portal (Postgres)
 
-Status: work in progress. Sections 1 to 6 are written (section 5 reviewed by the author; section 6 is a draft with two open parts).
+Status: work in progress. Sections 1 to 7 are written. Section 5 was reviewed by the author; sections 6 and 7 are drafts for review.
 
 ## 1. Assumptions and questions
 
@@ -327,3 +327,38 @@ Poll at most 1 s, then send at once if a token is free. At the portal peak of 60
 | Outage detection | 5 failures in a row within 10 s, then one probe every 10 s |
 | Wait before the lookup of a lost create | 30 s |
 | Lookup window before `attemptedAt` | 60 s |
+
+## 7. Both sides change the same record
+
+Draft for review. It adds no new rule. It shows the rules of sections 5 and 6 at work and states what must be true at the end.
+
+**The principle.** Each field is judged alone, by time (A6, A12). Edits to different fields never compete. For one field, the later time wins, and an exact tie goes to Salesforce (A11). The loser stays in `history`.
+
+### 7.1 Scenarios
+
+One contact. P is a portal value and S a Salesforce value. `sent` is `sentAt`, the time we started the call. Times are `hh:mm:ss`.
+
+| # | Timeline | Portal ends with | Salesforce ends with | Why |
+|---|----------|------------------|----------------------|-----|
+| 1 | Portal sets phone P at 10:00:00 (sent 10:00:01). Salesforce sets email S at 10:00:03. | phone P, email S | phone P, email S | Different fields, both survive (5.3, 6.1). |
+| 2 | Portal sets phone P at 10:00:05 (sent 10:00:06). Salesforce set phone S at 10:00:03. Its webhook reaches us at 10:00:08. | P | P | Portal is later. The Salesforce change is `superseded`. Our write reached Salesforce after S, so Salesforce holds P. No correction. |
+| 3 | Salesforce sets phone S at 10:00:05. Portal sets P at 10:00:00 and we send it at 10:00:08, before the webhook reaches us. The webhook arrives at 10:00:10. | S | S | Salesforce is later and wins. The portal change was already sent, and `sent` 10:00:08 is not earlier than 10:00:03 (S minus 2 s), so a correction write sends S. |
+| 4 | Portal sets P at 10:00:00 (sent 10:00:01). Salesforce sets S at 10:05:00. | S | S | Salesforce is later and wins. `sent` 10:00:01 is more than 2 s before 10:04:58, so Salesforce already held its own value after the edit. No correction. |
+| 5 | Portal sets P at 10:00:05 and Salesforce sets S at 10:00:05. | S | S | Exact tie, Salesforce wins (A11). If the portal change is still `pending`, it is `cancelled`. If it was sent, a correction write sends S. |
+| 6 | Salesforce API is down. Portal sets P at 10:00:00, row stays `pending`. Salesforce set S at 10:00:05, and its webhook reaches us only at 10:20:00. | S | S | Salesforce is later. The row is still `pending`, so it is `cancelled` and P is never sent. |
+| 7 | User A sets phone A at 10:00:00 and user B sets phone B at 10:00:02, same field. | B | B | A7: the later one wins and both stay in `history`. If A's row was already sent, B's row follows as a second call, in order (6.2). If both are `pending`, they may be merged (section 10). |
+| 8 | Salesforce set S at 10:00:06 and we have stored it. Portal saves P with `receivedAt` 10:00:04 (the clocks differ). | S | S | At save (6.1) P is earlier than the stored S, so P is `superseded` and no row is written for that field. |
+
+A row of the `outbox` can hold several fields. Each field is handled on its own: in scenario 5, the phone can be cancelled while the city in the same row is still sent.
+
+### 7.2 What must be true at the end
+
+When both queues are empty and nobody edits any more, every field holds the same value in the portal and in Salesforce: the value of the edit with the latest time, or the Salesforce one at an exact tie.
+
+This is the rule the tests of section 3 (step 1) and the demo check. It does not hold in these cases, which are known:
+
+- the clocks differ by more than the gap between two edits (A12);
+- two Salesforce edits of one field at the same instant (5.3);
+- a lost create is matched wrongly or not at all (O5, O8);
+- a row is `failed` because Salesforce refused the value (6.4);
+- a correction write is itself overwritten by a newer Salesforce edit. The rule of 6.6 repeats until the edits stop.
