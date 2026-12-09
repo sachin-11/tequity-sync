@@ -1,6 +1,6 @@
 # Two-way sync: Salesforce and the finance/CS portal (Postgres)
 
-Status: work in progress. Only section 1 is written so far.
+Status: work in progress. Sections 1 to 3 are written.
 
 ## 1. Assumptions and questions
 
@@ -21,6 +21,7 @@ assumption made by the author, not a fact about Salesforce. "If wrong" says what
 | A3 | A webhook carries only the fields that changed (`changedFields`), not the whole record. | Conflicts are decided per field. A full record would carry an old value of a field that the other side changed meanwhile, and overwrite it. | If a full record arrives, compare it with our stored current values and treat only the differing fields as changed (section 5). If Salesforce can never send a partial change, every webhook costs one read of our stored record. |
 | A4 | Salesforce lets us query records modified since a given time. | Without it, a missed webhook can only be found by scanning all 5,000,000 records: 5,000,000 / 100 per s = 50,000 s, about 14 h of the whole budget. | Missed webhooks cannot be recovered cheaply and some fields stay out of sync. The fallback is not yet proven: see open point O1. |
 | A5 | We write to Salesforce as one fixed integration user. We store that actor as `sync-service`. A webhook with `changedBy = sync-service` is our own write and is not written back to the portal. | It is the simplest way to stop echoes (section 9). | We need another echo check, for example a sync ID sent with every write. See also open point O4. |
+| A8 | The portal is ours to change: its save path writes the edit and an outbox row in one Postgres transaction. The portal and the sync service use the same Postgres database. | This is the only way to be sure no saved edit is missing from the queue. | If the portal cannot be changed, outbox rows must be created by a database trigger on the portal tables. If it is a different database, the one-transaction guarantee is lost and a missed edit needs the reconcile job (section 10). |
 
 ### What decides which edit is current
 
@@ -47,3 +48,54 @@ Note on A7: "send only the current value" applies to edits not yet sent. An edit
 - **O2. Clock skew and tie-break.** The size of the skew we tolerate, and what happens when both times are equal, are not decided. To settle in section 5 with timestamped scenarios.
 - **O3. Sharing the 30/s.** The 30 req/s left after live traffic is shared by the backlog drain and the reconcile job. The split is not decided (section 10).
 - **O4. Echo hole.** If Salesforce automation changes another field because of our write, that webhook may also say `changedBy = sync-service` and be dropped as an echo although it is a real change. Not in the brief whether this can happen. To test in section 9.
+- **O5. Create and record IDs.** The brief says both sides can create records, but not how a record created on one side is matched to the other side's ID, or how a create is repeated safely if the reply to it is lost. Without that, a retried create can make a duplicate. To settle in section 4 (data) and section 6. Whether Salesforce offers a safe repeat for creates is not given in the brief.
+
+## 2. Systems and interfaces
+
+```
+Salesforce --- HTTPS webhook ---> [endpoint] --- insert --> Postgres: inbox
+                                                                |
+Portal app --- one transaction: edit + receivedAt + outbox row -> Postgres: records, history, outbox
+                                                                |
+                                                          [sync worker]
+Salesforce <--- HTTPS record API (create, update), at most 90/s --- [sync worker]
+```
+
+Two processes, one codebase: the **endpoint** and the **sync worker**. The only thing between them is rows in Postgres.
+
+| Who | Calls whom | How | Notes |
+|-----|-----------|-----|-------|
+| Salesforce | endpoint | HTTPS webhook | Only the endpoint is reachable from outside. |
+| Endpoint | Postgres | insert into inbox, then ack | Checks the payload shape only. No other logic. A repeated `eventId` is ignored by a unique key. |
+| Portal app | Postgres | one transaction | Saves the edit, `receivedAt`, history and an outbox row together (A8). |
+| Sync worker | Postgres | reads inbox and outbox | Applies the ordering rule (section 5). |
+| Sync worker | Salesforce | HTTPS record API | Outbound calls only. Salesforce login is out of scope; we assume the worker holds a valid session. |
+
+**Why two processes.** The endpoint must ack quickly and keep accepting webhooks even while Salesforce is slow. The worker is limited to 90 req/s and must stop on a 429. If they were one process, a slow drain would slow the acks, and one crash would stop both.
+
+**Why Postgres rows and not a separate queue.** A queue in another store would need two writes (edit and queue entry) with no common transaction, so a crash between them loses a change. With rows in the same database, one transaction covers both, and a restart loses nothing. It also avoids a new component.
+
+**What crosses between the processes.**
+
+| Direction | Row | Fields |
+|-----------|-----|--------|
+| Inbound (Salesforce to portal) | inbox | `eventId` (unique), `recordId`, `objectType`, changed fields with their values, `occurredAt`, `changedBy` |
+| Outbound (portal to Salesforce) | outbox | `recordId`, `objectType`, changed fields with their values, `receivedAt`, actor (`editedBy`) |
+
+Section 4 adds the columns for status and attempts.
+
+**The worker has two separate loops**, one for the outbox and one for the inbox. They must not wait for each other: a 429 or an outage on the outbound side must never delay applying inbound events, or the 30 s limit breaks. The worker looks for new rows at least once a second (assumption; a shorter wait costs more database reads, a longer one eats into the 30 s).
+
+## 3. Subproblems in build order
+
+Riskiest first (the author chose same-field ordering as the riskiest part). No extra components: no broker, no cache, no scheduler. The reconcile job after an outage is a mode of the worker.
+
+| # | Subproblem | Why in this place | Done when |
+|---|-----------|-------------------|-----------|
+| 1 | Ordering and conflict rule (sections 5, 7, 8) | Riskiest: a wrong rule damages data silently. Duplicate and out-of-order handling rest on it. | A pure function with timestamped tests: edits to different fields both survive; same field gives one current value plus history; a duplicate does nothing; an older event after a newer one does not win. |
+| 2 | Outbound worker, rate cap and drain (sections 6, 10) | Second riskiest: the drain arithmetic does not close by itself (720 min). Needs the outbox and the 90/s cap. | At most 90/s; a 429 slows it and keeps the work; pending rows survive a restart. |
+| 3 | Loop prevention (section 9) | Needs outbound writes to carry the `sync-service` actor (A5). | Our own write coming back as a webhook is not written to the portal again. |
+| 4 | Inbound apply loop and the reconcile job (sections 5, 10) | Uses the rule from step 1. The reconcile job depends on A4 and is the least certain. | Inbox rows are applied in order; after an outage, changed records are compared and missed changes applied. |
+| 5 | Endpoint | Last: it only validates and inserts, so it carries the least risk. | Valid webhook is stored and acked fast; a repeated `eventId` is stored once. |
+
+Every step is tested before the next starts. Steps 1 to 4 can be tested without the endpoint by inserting rows directly.
