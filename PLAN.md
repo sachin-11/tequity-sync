@@ -63,7 +63,11 @@ Riskiest subproblems (first guess, to be confirmed in step 3): same-field confli
 - Record IDs (step 4): keep portal and Salesforce IDs separate, with our own mapping table `portalId <-> salesforceId`; the ID returned by a create is written to it.
   - Rejected: one shared key stored in Salesforce. It needs a new Salesforce field and Salesforce cannot be changed.
   - Why: matches the brief's limits. A webhook create is stored once because `salesforceId` is unique.
-  - Hole found in review: a lost reply to a create leaves the ID unknown, and a blind retry can duplicate the record. Not decided (DESIGN.md O5).
+  - Hole found in review: a lost reply to a create leaves the ID unknown, and a blind retry can duplicate the record.
+- Lost reply to a create: mark the outbox row `unknown`; before a retry, query Salesforce for a record created by `sync-service` in that time window with matching fields; found means write its ID to the mapping table, not found means retry. Creates only; updates are just repeated (same value again changes nothing).
+  - Rejected: blind retry and fix duplicates later. We cannot delete Salesforce records (out of scope), so a duplicate stays for ever.
+  - Depends on A4 and A5. Extra queries count against 90/s.
+  - Hole found in review (DESIGN.md O5): two unknown creates with identical fields cannot be told apart, so a record may be linked to the wrong portal ID.
 - Step 2 decisions are all made. Next: write DESIGN.md section 1 from them.
 
 ## Notes carried to later sections (author's instructions)
