@@ -60,6 +60,10 @@ Riskiest subproblems (first guess, to be confirmed in step 3): same-field confli
   - Assumption (not in the brief): we write to Salesforce as one fixed integration user.
   - Fallback if wrong (author's): another echo check in section 9, for example a sync ID sent with every write.
   - Hole found in review, to test in section 9: if Salesforce automation changes another field because of our write, that webhook may also carry `changedBy = sync-service` and would be dropped as an echo although it is a real change. Not in the brief whether this can happen; mark as assumption.
+- Record IDs (step 4): keep portal and Salesforce IDs separate, with our own mapping table `portalId <-> salesforceId`; the ID returned by a create is written to it.
+  - Rejected: one shared key stored in Salesforce. It needs a new Salesforce field and Salesforce cannot be changed.
+  - Why: matches the brief's limits. A webhook create is stored once because `salesforceId` is unique.
+  - Hole found in review: a lost reply to a create leaves the ID unknown, and a blind retry can duplicate the record. Not decided (DESIGN.md O5).
 - Step 2 decisions are all made. Next: write DESIGN.md section 1 from them.
 
 ## Notes carried to later sections (author's instructions)

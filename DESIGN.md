@@ -22,6 +22,7 @@ assumption made by the author, not a fact about Salesforce. "If wrong" says what
 | A4 | Salesforce lets us query records modified since a given time. | Without it, a missed webhook can only be found by scanning all 5,000,000 records: 5,000,000 / 100 per s = 50,000 s, about 14 h of the whole budget. | Missed webhooks cannot be recovered cheaply and some fields stay out of sync. The fallback is not yet proven: see open point O1. |
 | A5 | We write to Salesforce as one fixed integration user. We store that actor as `sync-service`. A webhook with `changedBy = sync-service` is our own write and is not written back to the portal. | It is the simplest way to stop echoes (section 9). | We need another echo check, for example a sync ID sent with every write. See also open point O4. |
 | A8 | The portal is ours to change: its save path writes the edit and an outbox row in one Postgres transaction. The portal and the sync service use the same Postgres database. | This is the only way to be sure no saved edit is missing from the queue. | If the portal cannot be changed, outbox rows must be created by a database trigger on the portal tables. If it is a different database, the one-transaction guarantee is lost and a missed edit needs the reconcile job (section 10). |
+| A9 | Portal IDs and Salesforce IDs stay different. We keep our own mapping table `portalId <-> salesforceId`. After a create, the ID Salesforce returns is written to it. A webhook that creates a record is stored once, because `salesforceId` is unique in the mapping table. | A shared key would need a new field in Salesforce, and the brief says Salesforce cannot be changed. | A lost reply to a create leaves us not knowing the new ID. See open point O5. |
 
 ### What decides which edit is current
 
@@ -48,7 +49,7 @@ Note on A7: "send only the current value" applies to edits not yet sent. An edit
 - **O2. Clock skew and tie-break.** The size of the skew we tolerate, and what happens when both times are equal, are not decided. To settle in section 5 with timestamped scenarios.
 - **O3. Sharing the 30/s.** The 30 req/s left after live traffic is shared by the backlog drain and the reconcile job. The split is not decided (section 10).
 - **O4. Echo hole.** If Salesforce automation changes another field because of our write, that webhook may also say `changedBy = sync-service` and be dropped as an echo although it is a real change. Not in the brief whether this can happen. To test in section 9.
-- **O5. Create and record IDs.** The brief says both sides can create records, but not how a record created on one side is matched to the other side's ID, or how a create is repeated safely if the reply to it is lost. Without that, a retried create can make a duplicate. To settle in section 4 (data) and section 6. Whether Salesforce offers a safe repeat for creates is not given in the brief.
+- **O5. Lost reply to a create.** With the mapping table (A9) we only learn the Salesforce ID from the reply. If the reply is lost, a blind retry can create a duplicate record. How to find out whether the create happened is not decided. To settle in section 4 and section 6. Whether Salesforce offers a safe repeat for creates is not given in the brief.
 
 ## 2. Systems and interfaces
 
