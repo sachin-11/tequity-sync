@@ -79,6 +79,9 @@ Riskiest subproblems (first guess, to be confirmed in step 3): same-field confli
   - Rejected: portal wins on a tie (we would overwrite a Salesforce user's edit); ordering by edit ID (portal edit ID and Salesforce `eventId` cannot be compared).
   - Why (author): the rule is fixed, so both systems end equal. With Salesforce winning, we only update the portal and nothing goes back. The brief does not call Salesforce the master; this is a choice.
   - Hole found in review (DESIGN.md O6): an older portal edit sent before a newer Salesforce webhook arrives overwrites it in Salesforce, and the two sides end different. To settle in section 7.
+- Clock skew (step 5, closes O2): compare raw times, later wins, exact tie goes to Salesforce; no allowance for clock difference (DESIGN.md A12).
+  - Rejected: a fixed offset added to Salesforce times (an unproven guess; a really newer edit would lose). Also rejected by Claude: a "tie window" (not transitive).
+  - Why (author): servers are normally kept in time by NTP, so the difference is small. Assumption, to be watched as a metric (section 11).
 - Step 2 decisions are all made. Next: write DESIGN.md section 1 from them.
 
 ## Notes carried to later sections (author's instructions)
