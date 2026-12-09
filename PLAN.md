@@ -98,6 +98,10 @@ Riskiest subproblems (first guess, to be confirmed in step 3): same-field confli
   - Weakness (author's): automation that writes exactly the value we sent looks like an echo. Rare, and mostly harmless: the portal already holds that value; one history row of the Salesforce-side change is lost. Written in the doc.
   - Added by Claude: matching is one-to-one (`echoSeenAt` on the outbox row), a match window of `sentAt` minus 2 s to plus 60 s (assumption), sent outbox rows kept 7 days, check per field so a webhook can be part echo and part real change.
 - Calls in flight (author asked to change the 20 in 6.9): reply time 0.3 s assumed, in flight at most 100, with the arithmetic `N / R` in the doc: 90/s needs 27 in flight at 0.3 s; 100 in flight is enough up to a 1.1 s reply; at the 60/s portal peak up to 1.67 s. Claude added: a call timeout of 10 s, and one record drains at about 3 calls/s because only one call per record is in flight, which is why merging matters.
+- Run rate after the interviewer asked "why not 100/s" (step 7): stay at 90/s (option 1).
+  - Why (author): the 100/s limit counts retries, and "keep the work" on a 429 means we can never go above the limit. So 10/s is kept for retries and 429 answers, and the rest (90 minus live traffic) goes to the drain.
+  - Cost accepted: slower than 100/s (k = 3: 240 min instead of 180 min for the backlog rows). Written in A2.
+- Author chose to skip a second interviewer pass and the optional code (11:47 on 9 Dec 2026).
 - Step 2 decisions are all made. Next: write DESIGN.md section 1 from them.
 
 ## Notes carried to later sections (author's instructions)
@@ -114,6 +118,6 @@ Riskiest subproblems (first guess, to be confirmed in step 3): same-field confli
 - [x] Step 4
 - [x] Step 5 (sections 5 to 9 written, reviewed by the author)
 - [x] Step 6 (sections 10 to 12 written, reviewed by the author)
-- [ ] Step 7 (interviewer review: fixes 1, 2, 4, 5, 6 applied; question 3 open: why 90/s and not 100/s)
-- [ ] Step 8
+- [x] Step 7 (one interviewer pass; fixes 1, 2, 4, 5, 6 applied; question 3 answered: stay at 90/s)
+- [x] Step 8 skipped by the author (no code; DESIGN.md only)
 - [ ] Step 9

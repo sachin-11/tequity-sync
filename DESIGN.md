@@ -1,6 +1,6 @@
 # Two-way sync: Salesforce and the finance/CS portal (Postgres)
 
-Status: work in progress. Sections 1 to 12 are written and were reviewed by the author. The fixes from the interviewer review (step 7) are in: contact-to-customer wait (6.2), record lock before the time is read (6.1), first load (A17), inbound lanes (10.11), wording of "two services". One question from that review is still open: why 90/s and not 100/s (A2).
+Status: work in progress. Sections 1 to 12 are written and were reviewed by the author. The fixes from the interviewer review (step 7) are in: contact-to-customer wait (6.2), record lock before the time is read (6.1), first load (A17), inbound lanes (10.11), wording of "two services". The last question of that review, why 90/s and not 100/s, was answered by the author (A2). No second review pass and no code were done, by the author's choice.
 
 ## 1. Assumptions and questions
 
@@ -12,7 +12,7 @@ assumption made by the author, not a fact about Salesforce. "If wrong" says what
 | # | Assumption | Reason | If wrong |
 |---|------------|--------|----------|
 | A1 | Peak 150 edits/s: 60 from the portal, 90 from Salesforce. Quiet hour 5/s. Peak is assumed to last the whole 6 h outage (worst case). | A low number (20 portal / 30 Salesforce) would hide the drain problem. | Backlog and drain time scale with the portal rate. At 20/s portal: backlog 432,000, drain at 70/s is about 103 min. At 80/s portal: backlog 1,728,000, drain at 10/s is 48 h. At 90/s portal or more, the backlog never drains. |
-| A2 | We send Salesforce at most 90 req/s. The other 10/s is kept for retries and for slowing down after a 429. | The 100/s limit includes retries, so running at 100 breaks it on the first retry. | Drain rate is 90 minus the live portal rate: 90 - 60 = 30/s. Backlog 60 x 21,600 = 1,296,000 calls, drain 43,200 s = 720 min (12 h). This is longer than the 6 h outage, so the design must shrink the backlog (merging, see section 10). Whether merging helps depends on how many edits hit the same record, which is not yet known. |
+| A2 | We send Salesforce at most 90 req/s. The other 10/s is kept for retries and for slowing down after a 429. | The 100/s limit includes retries, so running at 100 breaks it on the first retry. The brief says to slow down when told and keep the work, so we must never go above the limit. 10/s is kept for retries and 429 answers, and the rest (90 minus live traffic) goes to the drain. The brief also says to drain as fast as the limit allows. Running at 90 is slower than running at 100 (k = 3: 240 min instead of 180 min for the backlog rows, without the repair lane). The author accepts this for safety. | Drain rate is 90 minus the live portal rate: 90 - 60 = 30/s. Backlog 60 x 21,600 = 1,296,000 calls, drain 43,200 s = 720 min (12 h). This is longer than the 6 h outage, so the design must shrink the backlog (merging, see section 10). Whether merging helps depends on how many edits hit the same record, which is not yet known. |
 
 ### Behaviour of the two systems
 
