@@ -82,6 +82,10 @@ Riskiest subproblems (first guess, to be confirmed in step 3): same-field confli
 - Clock skew (step 5, closes O2): compare raw times, later wins, exact tie goes to Salesforce; no allowance for clock difference (DESIGN.md A12).
   - Rejected: a fixed offset added to Salesforce times (an unproven guess; a really newer edit would lose). Also rejected by Claude: a "tie window" (not transitive).
   - Why (author): servers are normally kept in time by NTP, so the difference is small. Assumption, to be watched as a metric (section 11).
+- Full record instead of changed fields (step 5): add `lastSalesforceValue` to `field_version`; only fields that differ from it count as changed (DESIGN.md A3).
+  - Rejected: compare with our stored current value (a newer portal edit not yet in Salesforce looks like a Salesforce change, and the old value overwrites it); ignore full records (real changes are lost, and "ignore" is not a behaviour).
+  - Found in review: this fixed an error in the first A3 text, which used the stored current value. Cost: field_version rows grow, live data about 5.6 GB instead of 4.2 GB.
+  - Open (DESIGN.md O7): when `lastSalesforceValue` changes.
 - Step 2 decisions are all made. Next: write DESIGN.md section 1 from them.
 
 ## Notes carried to later sections (author's instructions)
