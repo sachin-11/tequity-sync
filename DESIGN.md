@@ -1,6 +1,6 @@
 # Two-way sync: Salesforce and the finance/CS portal (Postgres)
 
-Status: work in progress. Sections 1 to 10 are written. Section 5 was reviewed by the author; sections 6 to 10 are drafts for review.
+Status: work in progress. Sections 1 to 12 are written. Section 5 was reviewed by the author; sections 6 to 12 are drafts for review.
 
 ## 1. Assumptions and questions
 
@@ -52,9 +52,9 @@ Note on A7: "send only the current value" applies to edits not yet sent. An edit
 
 ### Open points (not decided, not claimed to work)
 
-- **O1. Fallback for A4.** The idea of a full compare scan in a quiet hour does not fit: about 14 h at 100 req/s. It would only work if one request can read many records, which the brief does not say. To settle in section 10.
+- **O1. Fallback for A4.** The idea of a full compare scan in a quiet hour does not fit: about 14 h at 100 req/s. It would only work if one request can read many records, which the brief does not say. With the numbers of 10.9: the scan fits one quiet hour only if one request returns at least 35 records (A15); otherwise it runs over several nights.
 - **O8. Lost-create matching assumes Salesforce stores values as we sent them.** If Salesforce changes a value (for example the format of a phone number), the lookup in 6.5 finds no match and the create is sent again: a duplicate. Not in the brief. The safety net in 6.5 (step 7) would call a person.
-- **O3. Sharing the 30/s.** The 30 req/s left after live traffic is shared by the backlog drain and the reconcile job. The split is not decided (section 10).
+- **O3. Sharing the 30/s.** The 30 req/s left after live traffic is shared by the backlog drain and the reconcile job. The split is proposed in 10.7 (a repair lane with priority, at most 10/s). The author has not confirmed it.
 - **O4. Automation that writes the same value (weakness of the echo rule).** If Salesforce automation writes exactly the value we just sent, to the same field, as `sync-service`, it looks like our echo and is dropped. The author considers this rare. It is mostly harmless: the portal already holds that value, because we sent it. What is lost is one `history` row for the Salesforce-side change. Whether such automation exists is not in the brief. To describe in section 9.
 - **O5. Matching after a lost create (A10).** Two `unknown` creates with identical fields in the same time window cannot be told apart by fields. One found record could be linked to the wrong portal ID, and later updates of the two portal records would go to the wrong Salesforce records. Rule (6.5, 9.3): one found record is linked to at most one `unknown` row, taken in the order the creates were attempted (not proven correct). The webhook of the new record now links it early (9.3), but two creates with identical fields stay ambiguous.
 
@@ -589,3 +589,97 @@ The scan fits one quiet hour only if one request returns at least 35 records (5,
 3. The reconcile job starts (10.6), in the repair lane.
 4. Live rows go first, the backlog uses the rest (10.5).
 5. When the backlog and the repair lane are empty, the system is in its normal state again.
+
+## 11. Metrics and when we call someone
+
+Draft for review. Three metrics, each checked every 10 s. "Call" means the person on duty is called. All the values below are assumptions of the author's design, to be tuned with real traffic. How the call is sent is out of scope.
+
+### 11.1 The three metrics
+
+| # | Metric | How it is measured | Normal | Call at |
+|---|--------|--------------------|--------|---------|
+| M1 | **Outbound lag** (portal to Salesforce) | Age of the oldest `pending` row in `outbox`, now minus its newest `receivedAt`. Its meaning depends on the state of the sender (below). | Under 5 s | See 11.2 |
+| M2 | **Inbound lag** (Salesforce to portal) | Age of the oldest `inbox` row with status `new`, now minus `storedAt`. Also the `waiting` rows (5.5) and the endpoint errors. | Under 3 s | See 11.3 |
+| M3 | **Correctness alarms** | A count of conditions that mean data may be wrong. Any one of them is a call. | 0 | At 1 or more, see 11.4 |
+
+### 11.2 M1, outbound lag, by state of the sender
+
+| State | Call when | Why |
+|-------|-----------|-----|
+| Sender up, no backlog (no `pending` row older than 30 s) | Oldest `pending` row is older than **60 s** for 1 minute | The target is 30 s. 60 s is twice that, held long enough not to fire on one slow call. It catches a stuck sender, a long 429 pause, a slow Salesforce. |
+| Sender in the outage state (6.4) | The state lasts **5 minutes**. One call, no repeats. | The outage is known; the call is to tell a person. |
+| Sender up, draining a backlog | The number of backlog rows has **not gone down in 10 minutes**, or the drain ETA is above **720 min**. | During a drain the oldest row is old by design, so its age is not used. ETA = backlog rows / 30 per second. 720 min is the drain with no merge (10.8); more than that means something is wrong. |
+
+Shown on the dashboard, no call: the number of backlog rows, the drain ETA, tokens used per second, the number of 429 answers.
+
+### 11.3 M2, inbound lag
+
+Call when any of these holds:
+
+- the oldest `new` row in `inbox` is older than **60 s** for 1 minute (the apply loop is stuck or too slow, 5.6);
+- a row has been `waiting` for more than **15 minutes**, or more than **1,000** rows are `waiting` (5.5);
+- the endpoint answers 5xx to webhooks for more than **1 minute** (the insert fails, 5.1).
+
+### 11.4 M3, correctness alarms
+
+| # | Condition | Call at | Where it comes from |
+|---|-----------|---------|---------------------|
+| a | A duplicate record: the reconcile job finds a record made by `sync-service` that is not in `id_map` | at once | 6.5 step 7. We cannot delete Salesforce records, so it stays until a person acts. |
+| b | An `outbox` row is `failed` (Salesforce refused the data) | older than 15 min | 6.4. The two sides differ for that field. |
+| c | A create is `unknown` while the sender is up | older than 10 min | 6.5. The lookup runs after 30 s, so 10 min means it did not resolve. |
+| d | **Clock difference.** For each echo we matched (5.2), take `occurredAt` minus the middle of our call (between `sentAt` and the reply). The median over 5 min. | absolute value above **2 s** | A12. Normal is close to 0 (about the time a call takes). The 2 s is the same as in 6.6. If it is reached, an allowance for the difference has to be added to the ordering rule. |
+| e | **Loop alarm**: one field has more than 10 applied changes in 1 minute | at once | 9.4 |
+| f | Our requests to Salesforce in one second | above **100** | A2. Counted by us, including retries and lookups. |
+
+### 11.5 What this does not watch
+
+A silent mistake that none of these conditions shows, for example a wrong match of two identical creates (O5) or a value that Salesforce changed (O8). These are found only by the fallback scan (10.9) or by a person.
+
+## 12. What is left out
+
+### 12.1 Out of scope in the brief
+
+- Deletes of records, in either system.
+- Salesforce login (how the sender gets and renews its session).
+- Any visual user interface. The flag for an overwritten edit (A7) is data, not a screen.
+- A second region.
+- A load test against a real Salesforce. The numbers in this design (about 10 ms per apply, 0.3 s reply time) are estimates and have not been measured.
+
+### 12.2 Left out by the author's choice
+
+- **Who is allowed to send a webhook.** The endpoint checks the shape of a payload (5.1), not who sent it. A way to check the sender has to be added before real use. Not designed here, because the brief does not say what Salesforce offers.
+- **Who is allowed to edit in the portal.** `editedBy` is taken as given.
+- **The `owner` field.** It is treated as a plain value. How a portal user maps to a Salesforce user is not designed (assumption).
+- **Formats and checks of values.** Phone, email, city and status are copied as they are. Salesforce may refuse or change a value (6.4, O8).
+- **Time zones.** All times are taken as UTC, as an assumption.
+- **Old data.** `history` grows without end (about 0.1 GB a day in quiet use, 2.9 GB a day in the worst case, section 4). Splitting it by month is mentioned but not designed. No rule for deleting history, because the brief says to keep it.
+- **More than one sender.** Only one sender sends at a time (6.2). A second one only waits. A busier system would need a shared rate limit.
+
+### 12.3 Known limits of the design
+
+| Limit | Where | What happens |
+|-------|-------|--------------|
+| **The reconcile job uses the last-modified time of the whole record.** Salesforce gives one time for a record, not for each field. A field that changed earlier gets the later time of the record. | 10.6 | Salesforce looks newer than it was, so a portal edit made in between can lose when it should have won. Example below. |
+| The clocks of the two systems differ by more than the gap between two edits | A12 | The older edit can be put first. Watched by 11.4 (d). |
+| Two Salesforce edits of one field at exactly the same instant | 5.3 | The one applied first stays. |
+| Two creates with identical values and replies lost | O5, 9.3 | A record can be linked to the wrong portal record, and later edits cross. |
+| Salesforce automation writes exactly the value we just sent | O4 | Taken as our echo. The portal already holds that value. One `history` row is lost. |
+| Salesforce changes a value we send | O8 | The create lookup finds no match and may make a duplicate. A different value is applied as a real change. |
+| A row is `failed` because Salesforce refused the data | 6.4 | The two sides differ until a person acts. |
+| The fallback scan runs over several nights if N is small | 10.9 | A lost change can stay unseen as long as the cycle. |
+| The 30 s target is not met during an outage, a 429 pause or the drain of a backlog | 6.8, 10.8 | It holds for live rows once both systems are up (10.5). |
+| The peak (A1) and the repeat of edits per record (A16, k) are assumptions | A1, A16 | If k is 1, the drain after a 6 h peak takes 725 min. |
+
+**Example of the first limit.** At 10:00:00 a Salesforce user sets the email of record K to S. The webhook is lost in the outage. At 10:05:00 a portal user sets it to P (still `pending`). At 10:10:00 a Salesforce user sets the city. That webhook is lost too. After the outage, the reconcile job reads K with `lastModified` 10:10:00 and sees email S, different from `lastSalesforceValue`. It gives the email the time 10:10:00. That is later than the portal's 10:05:00, so Salesforce wins and P is taken out of the `outbox` (6.6). By the real times the portal should have won (10:05:00 is later than 10:00:00). The edit P stays in `history`, but it is not the current value. The error always goes the same way: Salesforce looks newer than it was, so portal edits are the ones that can be lost.
+
+### 12.4 Questions that would change the design most
+
+| Question | If the answer differs | See |
+|----------|-----------------------|-----|
+| How many records does one query return (N)? | Reconcile and the fallback scan take hours instead of minutes. | A15, 10.8, 10.9 |
+| Is there a query for records modified since a time? | No cheap way to find missed webhooks. | A4 |
+| Does a create webhook list every field? | Creates wait until the reconcile job fetches them. | A13 |
+| Is there one fixed integration user? | The echo check cannot use `changedBy`. | A5 |
+| Does Salesforce change the values we send? | The create lookup and the echo match fail. | O8 |
+| Does Salesforce resend a webhook after an error, and for which errors? | Missed webhooks cannot be reduced to the outage gap. | 5.1 |
+| What is the real peak, and how often is the same record edited (k)? | The drain times of 10.8 change. | A1, A16 |

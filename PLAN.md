@@ -113,7 +113,7 @@ Riskiest subproblems (first guess, to be confirmed in step 3): same-field confli
 - [x] Step 3
 - [x] Step 4
 - [ ] Step 5 (sections 5 to 9 written; 5 reviewed by the author, 6 to 9 drafts for review)
-- [ ] Step 6 (section 10 drafted; 11 and 12 to do)
+- [ ] Step 6 (sections 10 to 12 drafted, awaiting review)
 - [ ] Step 7
 - [ ] Step 8
 - [ ] Step 9
