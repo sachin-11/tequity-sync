@@ -1,6 +1,6 @@
 # Two-way sync: Salesforce and the finance/CS portal (Postgres)
 
-Status: work in progress. Sections 1 to 7 are written. Section 5 was reviewed by the author; sections 6 and 7 are drafts for review.
+Status: work in progress. Sections 1 to 9 are written. Section 5 was reviewed by the author; sections 6 to 9 are drafts for review.
 
 ## 1. Assumptions and questions
 
@@ -34,6 +34,7 @@ assumption made by the author, not a fact about Salesforce. "If wrong" says what
 | A11 | If a Salesforce edit and a portal edit have exactly the same time, Salesforce wins. The rule is fixed, so both systems end with the same value. | If the portal value won a tie, we would write it to Salesforce and overwrite a Salesforce user's edit. If Salesforce wins, we update the portal; a correction write goes back only when our own write had already reached Salesforce (6.6). The brief does not say Salesforce is the master. This is the author's choice. | Any fixed rule keeps both sides equal. Only which side wins would change. Comparing edit IDs was rejected: a portal edit ID and a Salesforce `eventId` cannot be compared with each other. |
 | A12 | Edits are compared by their raw times: the later time wins, and an exact tie goes to Salesforce (A11). There is no allowance for a difference between the two clocks. We assume both servers are kept in time by NTP, so the difference is small. The difference is watched as a metric (section 11). | A fixed allowance (for example 2 s added to Salesforce times) would be a guess without evidence, and it would make a really newer edit lose. A "tie window" was also rejected: it is not transitive (a ties with b, b ties with c, but a does not tie with c). | Two edits closer in time than the clock difference can be put in the wrong order. The bigger the difference, the more edits are affected. If the metric shows a large difference, an allowance has to be added. |
 | A13 | A webhook for a record we do not know is a create only if its `changedFields` lists every field of that object (3 for a customer, 6 for a contact, blank ones included). | The webhook has no create or update flag in the brief. This is the only way to tell a create from an update that arrived before its create. | If a create lists only its non-blank fields, it looks like an update of an unknown record. It then waits until the limits in section 5 fire, and the reconcile read fetches the record. |
+| A14 | A duplicated webhook has the same `eventId` as the original. | The brief says webhooks may be duplicated and gives an `eventId`; we take it as the key for that. | If a duplicate came with a new `eventId`, the unique key would not stop it. Applying it again still changes nothing: same field, same time, same value is `superseded` (5.3). The cost is one extra `history` row (8.1). |
 
 Note on A7: "send only the current value" applies to edits not yet sent. An edit already sent stays sent, and the later edit follows as a second call.
 
@@ -53,7 +54,7 @@ Note on A7: "send only the current value" applies to edits not yet sent. An edit
 - **O8. Lost-create matching assumes Salesforce stores values as we sent them.** If Salesforce changes a value (for example the format of a phone number), the lookup in 6.5 finds no match and the create is sent again: a duplicate. Not in the brief. The safety net in 6.5 (step 7) would call a person.
 - **O3. Sharing the 30/s.** The 30 req/s left after live traffic is shared by the backlog drain and the reconcile job. The split is not decided (section 10).
 - **O4. Automation that writes the same value (weakness of the echo rule).** If Salesforce automation writes exactly the value we just sent, to the same field, as `sync-service`, it looks like our echo and is dropped. The author considers this rare. It is mostly harmless: the portal already holds that value, because we sent it. What is lost is one `history` row for the Salesforce-side change. Whether such automation exists is not in the brief. To describe in section 9.
-- **O5. Matching after a lost create (A10).** Two `unknown` creates with identical fields in the same time window cannot be told apart by fields. One found record could be linked to the wrong portal ID, and later updates of the two portal records would go to the wrong Salesforce records. Rule to write in section 6: one found record is linked to at most one `unknown` row, taken in the order the creates were attempted (not proven correct). Whether the webhook of a created record can help match it (it carries the Salesforce ID and `changedBy = sync-service`) is to be checked in section 9.
+- **O5. Matching after a lost create (A10).** Two `unknown` creates with identical fields in the same time window cannot be told apart by fields. One found record could be linked to the wrong portal ID, and later updates of the two portal records would go to the wrong Salesforce records. Rule (6.5, 9.3): one found record is linked to at most one `unknown` row, taken in the order the creates were attempted (not proven correct). The webhook of the new record now links it early (9.3), but two creates with identical fields stay ambiguous.
 
 ## 2. Systems and interfaces
 
@@ -170,7 +171,7 @@ The inbox loop (section 2) looks for rows that are `new`, or `waiting` with `nex
 
 For one row:
 
-1. **Echo check, field by field.** Only if `changedBy` is `sync-service`. A field is our echo if it matches a write we sent: an `outbox` row with status `sent` (or still in flight; the apply waits for the row lock, as in 6.6) for the same record, whose `changedFields` has the same field with the same value, whose `echoSeenAt` is empty, and with `occurredAt` between `sentAt` minus 2 s and `sentAt` plus 60 s (assumption). A match sets `echoSeenAt`, so one write explains only one webhook, and the field is dropped. The fields that do not match are applied as real changes in the next steps. If all fields were dropped, the row is marked `ignored` and nothing else happens. A `sync-service` webhook that matches nothing is a real change. More in section 9 (weakness: O4).
+1. **Echo check, field by field.** Only if `changedBy` is `sync-service`. A field is our echo if it matches a write we sent: an `outbox` row with status `sent` (or still in flight; the apply waits for the row lock, as in 6.6) for the same record, whose `changedFields` has the same field with the same value, whose `echoSeenAt` is empty, and with `occurredAt` between `sentAt` minus 2 s and `sentAt` plus 60 s (assumption). A match sets `echoSeenAt`, so one write explains only one webhook, and the field is dropped. The fields that do not match are applied as real changes in the next steps. If all fields were dropped, the row is marked `ignored` and nothing else happens. A `sync-service` webhook that matches nothing is a real change. For a record that is not in `id_map` yet, the create-echo check of 9.3 runs first, so the echo of one of our creates is never stored as a new portal record. More in section 9 (weakness: O4).
 2. **Find the record.** Look up `salesforceId` in `id_map`.
    - Known: go on.
    - Unknown and `changedFields` lists every field of the object (A13): it is a **create**. Insert the portal record, one `field_version` row per field, one `history` row per field (`previousValueSeen` empty, outcome `applied`), and the `id_map` row. `salesforceId` is unique in `id_map`, so a second worker cannot create it twice.
@@ -197,6 +198,8 @@ For one field with new value `v` and time `t = occurredAt`, compare with the `fi
 - **Superseded:** the column does not change. One `history` row with outcome `superseded`. `lastSalesforceValue` and `lastSalesforceTime` are set as in 6.7, because the event still tells us what Salesforce holds. They are not changed blindly: a late old event must not set them back (6.7).
 
 A change that was `applied` and later replaced by a newer one keeps its `applied` row. `superseded` only means "never became current".
+
+If the `history` insert for a field hits an existing `eventKey`, that field was already handled. Skip it and change nothing, including `lastSalesforceValue` and `lastSalesforceTime` (section 8).
 
 ### 5.4 Scenarios (timestamps in one day, `hh:mm:ss`)
 
@@ -278,7 +281,7 @@ Salesforce says "slow down". The work is not lost: the row stays `pending` on di
 6. If Salesforce cannot be reached, the row stays `unknown`. Still no blind retry.
 7. Safety net: if the reconcile job finds a record created by `sync-service` that is not in `id_map`, a person is called. It means a duplicate was made.
 
-Lookups use the same 90/s bucket and depend on A4 and A5.
+Lookups use the same 90/s bucket and depend on A4 and A5. If the webhook of the new record arrives first, it links the record without the lookup (9.3).
 
 ### 6.6 Our write overwrites a newer Salesforce edit: the correction write
 
@@ -376,3 +379,86 @@ This is the rule the tests of section 3 (step 1) and the demo check. It does not
 - a lost create is matched wrongly or not at all (O5, O8);
 - a row is `failed` because Salesforce refused the value (6.4);
 - a correction write is itself overwritten by a newer Salesforce edit. The rule of 6.6 repeats until the edits stop.
+
+## 8. Duplicate webhook; older webhook after newer
+
+Draft for review. No new rule except the skip of 5.3 and the assumption A14. Times are `hh:mm:ss`.
+
+### 8.1 Duplicate webhooks
+
+Two layers stop a duplicate. The `inbox` has a unique `eventId` (5.1). If that is not enough, `history` has a unique `eventKey` (event ID plus field), and a field whose `eventKey` already exists is skipped (5.3).
+
+| # | Timeline | Result |
+|---|----------|--------|
+| D1 | Event E1 (contact K, phone X, `occurredAt` 10:00:05) is delivered at 10:00:06 and again at 10:00:07, before the first is applied. | One `inbox` row. The second insert is skipped and the endpoint still answers success. One `history` row. |
+| D2 | E1 is delivered at 10:00:06, applied at 10:00:07, delivered again at 10:00:30. | The insert is skipped, the row already exists. Nothing changes. |
+| D3 | E1 was applied on day 1. Its `inbox` row is removed after 7 days. E1 is delivered again on day 9. | The insert works, the apply starts. The phone is judged: E1 is older than the current value, or equal to it, so it is `superseded`. The `history` insert hits `eventKey` E1 + phone, so the field is skipped. Nothing changes, including `lastSalesforceValue`. |
+| D4 | The two deliveries of E1 arrive in the same millisecond. | The unique key lets one insert win. The other is skipped. |
+| D5 | (A14 broken) The duplicate has a new `eventId`: same record, phone X, `occurredAt` 10:00:05. | Not stopped by the keys. Same field, same time, same value from Salesforce is `superseded` (5.3). One extra `history` row, no change of value. |
+
+**Our own repeats.** A portal edit is saved once, in one transaction, so it cannot be duplicated by us. A repeated call to Salesforce is safe for an update (the same value is written again, 6.4) and is handled by 6.5 for a create. A repeated update can cause a second webhook that does not match a write of ours (the first echo already used up the match, 5.2). It is then applied as a real change with the same value: one extra `history` row, and at most one correction write (6.6), whose echo is matched. There is no loop (section 9).
+
+### 8.2 Older webhook after a newer one
+
+The ordering rule judges each field by its own time (5.3), not by the order of arrival. So an old event that comes late cannot win.
+
+| # | Timeline | Result |
+|---|----------|--------|
+| O1 | Salesforce sets phone W at 10:00:03 (E1) and X at 10:00:05 (E2). E2 arrives at 10:00:06, E1 at 10:00:09. | After E2: phone X, `eventTime` 10:00:05. E1 is older, so it is `superseded`. `history` has a row for it with `previousValueSeen` X. The phone stays X. `lastSalesforceValue` is not set back (6.7). |
+| O2 | E1 changes email at 10:00:03 and E2 changes phone at 10:00:05. E2 arrives first. | Different fields. Both are applied, in whatever order. |
+| O3 | Portal sets phone P at 10:00:05. A Salesforce phone change from 10:00:03 arrives at 10:00:08. | See 5.4 (2) and 7.1 (2). The portal value stays. |
+| O4 | The update of a status at 10:00:02 arrives before the create of the record at 10:00:00. | See 5.4 (5). The update waits, the create is applied, the update is tried again. |
+| O5 | Three phone changes: A at 10:00:01, B at 10:00:02, C at 10:00:03. Arrival order C, A, B. | C is applied. A and B are `superseded`. Final value C. |
+| O6 | The same three, arrival order A, B, C. | All three are applied, each replaces the last. Final value C. `history` has three rows too, but with other outcomes than in O5. |
+
+**What is guaranteed.** Whatever the order of arrival, the final value of a field is that of the event with the latest time. What can differ with the order is only `previousValueSeen` and `outcome` in `history` (section 4). This is the property the tests of section 3 (step 1) shuffle events to check. It does not hold for two Salesforce events of one field at exactly the same instant (5.3).
+
+## 9. Loop prevention
+
+Draft for review. Most of the work is done by the echo rule (5.2). Times are `hh:mm:ss`.
+
+### 9.1 Why there can be no endless loop
+
+A loop needs a Salesforce change to cause a write back to Salesforce, which causes a webhook, and so on. Here:
+
+1. **A change from Salesforce never creates an `outbox` row**, except a correction write (6.6).
+2. **A correction is made only for a row with `kind = edit`.** A correction row is never looked at again. So a correction cannot cause another correction on its own.
+3. A new write needs a **new** portal edit or a **new** Salesforce edit with a later time. Without them, the traffic ends.
+
+This holds even if no echo is recognised. The echo rule (9.2) is not what stops the loop. It keeps our own writes out of `history` and stops them being taken as changes.
+
+### 9.2 The echo rule at work
+
+The rule is in 5.2: `changedBy = sync-service` and a match with a write we sent (same record, field and value, once, within the window).
+
+| # | Timeline | Result |
+|---|----------|--------|
+| L1 | Portal sets phone P at 10:00:00, sent at 10:00:01. Webhook: phone P, `changedBy = sync-service`, `occurredAt` 10:00:01, arrives at 10:00:02. | Echo. The field is dropped, `echoSeenAt` is set, no `history` row, no `outbox` row. |
+| L2 | The same webhook arrives at 10:00:01.4. The reply to the call is processed at 10:00:01.5. | The apply waits for the row lock, then the row is `sent`, and the webhook matches (5.2). |
+| L3 | After our phone write, Salesforce automation running as `sync-service` sets status to `Active`. | The status does not match any write of ours. It is a real change and is applied. This is the case that the actor alone got wrong. |
+| L4 | Automation as `sync-service` writes exactly the phone value we just sent. | Taken as our echo and dropped. The weakness O4. The portal already holds the value. |
+| L5 | We send phone `0123` at 10:00:01. Salesforce stores `+91 0123` and sends a webhook with `changedBy = sync-service`, `occurredAt` 10:00:01. | The value differs, so no match: a real change. It is later than the portal edit (10:00:00) and wins. The portal takes `+91 0123`. The portal change was already sent (`sentAt` 10:00:01, not more than 2 s before 10:00:01), so a correction write sends `+91 0123` at 10:00:03. If its echo comes, it matches the correction row and is dropped. The traffic ends after one extra write (O8). |
+| L6 | The echo of that correction write arrives. | It matches the correction row (same field and value) and is dropped. |
+
+### 9.3 Echo of a create (the check for O5)
+
+A create is the hard case: the Salesforce ID of the new record is not known to us yet, so the webhook cannot be matched by record. Without a check, the webhook of our own create would be taken (A13) as a create made in Salesforce, and the portal would get a second record.
+
+For a webhook with `changedBy = sync-service` whose `recordId` is not in `id_map`, and whose `changedFields` lists every field of the object (A13):
+
+1. Look for `outbox` rows with `operation = create` and status `unknown`, or `pending` with an attempt in flight (the apply waits for the row lock, as in L2), of the same `objectType`, with the same value in every field, and with `occurredAt` between `attemptedAt` minus 2 s and `attemptedAt` plus 60 s (assumption). For a contact, the `customer` value is compared after translating the Salesforce customer ID with `id_map`; if that customer is not mapped yet, the row waits (5.2, step 3).
+2. If one row matches, write `id_map` (portal ID of the row, `recordId` of the webhook), set the row to `sent`, and drop the webhook as an echo. No portal record is made and no lookup of 6.5 is needed.
+3. If several rows match (identical creates), take the one with the earliest `attemptedAt` that is not yet linked, and link the webhook to it. One row is linked to one webhook only.
+4. If no row matches, it is a create made in Salesforce, and 5.2 goes on as for any create.
+
+| # | Timeline | Result |
+|---|----------|--------|
+| C1 | Portal creates contact K at 10:00:00. Sent at 10:00:01, the reply is received, `id_map` has the new ID `003X`. The webhook for `003X` arrives at 10:00:03. | The record is known. It is the normal echo of 9.2: every field matches the create row. Dropped. |
+| C2 | The same, but the reply is lost (timeout at 10:00:11, row `unknown`). The webhook for `003X`, `occurredAt` 10:00:01, arrives at 10:00:03 and waits for the row lock until 10:00:11. | One `unknown` row matches. `id_map` gets K and `003X`, the row becomes `sent`. No second record, no retry. |
+| C3 | The reply is lost and no webhook ever arrives. | After 30 s (6.5) the lookup finds the record, or does not, and then the create is sent again. |
+| C4 | A sales user, `changedBy = ravi`, creates a contact in Salesforce. | `changedBy` is not `sync-service`. It is a create made in Salesforce and the portal creates its record (5.2). |
+| C5 | Two creates with the same values: row R1 attempted at 10:00:01, row R2 at 10:00:02. Webhooks `003A` (`occurredAt` 10:00:01.5) and `003B` (10:00:02.5) arrive, both replies lost. | `003A` goes to R1, `003B` to R2. If `003B` arrives first, it goes to R1. The records have the same values, so no value is wrong, but later edits of R1 and R2 go to the crossed records. This is the part of O5 that stays open. |
+
+### 9.4 Backstop
+
+A loop alarm (section 11): if one field receives more than 10 applied changes within 1 minute, a person is called. The numbers are assumptions. It is a backstop in case something that is not described here keeps the traffic going.
