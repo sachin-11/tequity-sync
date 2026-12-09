@@ -1,6 +1,6 @@
 # Two-way sync: Salesforce and the finance/CS portal (Postgres)
 
-Status: work in progress. Sections 1 to 12 are written. Section 5 was reviewed by the author; sections 6 to 12 are drafts for review.
+Status: work in progress. Sections 1 to 12 are written and were reviewed by the author. The fixes from the interviewer review (step 7) are in: contact-to-customer wait (6.2), record lock before the time is read (6.1), first load (A17), inbound lanes (10.11), wording of "two services". One question from that review is still open: why 90/s and not 100/s (A2).
 
 ## 1. Assumptions and questions
 
@@ -29,7 +29,7 @@ assumption made by the author, not a fact about Salesforce. "If wrong" says what
 
 | # | Assumption | Reason | If wrong |
 |---|------------|--------|----------|
-| A6 | Time decides. Webhook: `occurredAt`. Portal edit: `receivedAt`, the server time at which the edit is saved, stamped in the same Postgres transaction as the save (never when the worker sends it). | Both sides must be compared by one thing. A version number cannot be compared with a Salesforce time. Stamping at save time keeps an edit made before an outage older than a Salesforce edit made during it. | If the two clocks differ, an older edit can beat a newer one inside that gap. See open point O2. |
+| A6 | Time decides. Webhook: `occurredAt`. Portal edit: `receivedAt`, the Postgres clock time taken in the same transaction as the save, after the lock of the record (6.1), never when the worker sends it. | Both sides must be compared by one thing. A version number cannot be compared with a Salesforce time. Stamping at save time keeps an edit made before an outage older than a Salesforce edit made during it. | If the two clocks differ, an older edit can beat a newer one inside that gap. See open point O2. |
 | A7 | Two portal users, same field: the later `receivedAt` is the current value, both edits stay in history, only the current value is sent. The earlier user's edit is overwritten, and the field is flagged on the next read so they can see it. | It follows from A6: one current value plus history. A version check that rejects the second save would need an "expected old value" in the portal API, which the brief does not give. | If users must never lose an edit silently, the portal API has to carry the old value and reject stale saves. |
 | A11 | If a Salesforce edit and a portal edit have exactly the same time, Salesforce wins. The rule is fixed, so both systems end with the same value. | If the portal value won a tie, we would write it to Salesforce and overwrite a Salesforce user's edit. If Salesforce wins, we update the portal; a correction write goes back only when our own write had already reached Salesforce (6.6). The brief does not say Salesforce is the master. This is the author's choice. | Any fixed rule keeps both sides equal. Only which side wins would change. Comparing edit IDs was rejected: a portal edit ID and a Salesforce `eventId` cannot be compared with each other. |
 | A12 | Edits are compared by their raw times: the later time wins, and an exact tie goes to Salesforce (A11). There is no allowance for a difference between the two clocks. We assume both servers are kept in time by NTP, so the difference is small. The difference is watched as a metric (section 11). | A fixed allowance (for example 2 s added to Salesforce times) would be a guess without evidence, and it would make a really newer edit lose. A "tie window" was also rejected: it is not transitive (a ties with b, b ties with c, but a does not tie with c). | Two edits closer in time than the clock difference can be put in the wrong order. The bigger the difference, the more edits are affected. If the metric shows a large difference, an allowance has to be added. |
@@ -37,6 +37,7 @@ assumption made by the author, not a fact about Salesforce. "If wrong" says what
 | A14 | A duplicated webhook has the same `eventId` as the original. | The brief says webhooks may be duplicated and gives an `eventId`; we take it as the key for that. | If a duplicate came with a new `eventId`, the unique key would not stop it. Applying it again still changes nothing: same field, same time, same value is `superseded` (5.3). The cost is one extra `history` row (8.1). |
 | A15 | One Salesforce query for records modified since a given time returns up to N = 200 records per request, each with all its fields and a last-modified time. | Needed for the reconcile job (10.6) and for the fallback scan (10.9). The brief does not say how many records a request can return. N is the author's assumption, to be confirmed. | The cost of both is per request. If N is 1, the reconcile job after an outage takes hours and the scan does not fit a quiet hour. See 10.8 and 10.9. |
 | A16 | In an outage, the pending edits of the portal (and the missed edits of Salesforce) hit on average k = 3 edits per record that is edited at all. The author's reason: people change the same record again and again. | Merging pending edits of one record into one call (10.4) only saves what is repeated. k = 3 is the headline number of 10.8; the table there shows other values. To be confirmed by the author. | If every edit is on a different record (k = 1), merging saves nothing and the drain takes 725 min (10.8). |
+| A17 | At go-live both systems already hold the same records, and we are given the matching of the two sets of IDs (`id_map`). `field_version` is filled from the current values: `lastSalesforceValue` is the value, `eventTime` is the last-modified time of the record. | The brief gives no common key to match existing records, so we cannot build the matching ourselves. | If we had to read every Salesforce record: 5,000,000 / N requests. At N = 200 that is 25,000, about 5 minutes at the quiet-hour spare of 88/s. At N = 1 it is 5,000,000, about 16 hours. Matching the existing records is a separate task and is not designed here (section 12). |
 
 Note on A7: "send only the current value" applies to edits not yet sent. An edit already sent stays sent, and the later edit follows as a second call.
 
@@ -69,7 +70,7 @@ Portal app --- one transaction: edit + receivedAt + outbox row -> Postgres: reco
 Salesforce <--- HTTPS record API (create, update), at most 90/s --- [sync worker]
 ```
 
-Two processes, one codebase: the **endpoint** and the **sync worker**. The only thing between them is rows in Postgres.
+**Two services, one repository:** the **endpoint** and the **sync worker**. They run as separate processes and are started and restarted separately. The only thing between them is rows in Postgres.
 
 | Who | Calls whom | How | Notes |
 |-----|-----------|-----|-------|
@@ -169,7 +170,7 @@ The endpoint does nothing else. No ordering, no lookups.
 
 ### 5.2 Worker: apply loop
 
-The inbox loop (section 2) looks for rows that are `new`, or `waiting` with `nextAttemptAt` in the past, at least once a second. It takes a batch (assumed 100 rows) with `FOR UPDATE SKIP LOCKED`, so two worker processes never take the same row. Each row is applied in one transaction. Within it, a Postgres advisory lock on the record stops two events for the same record from being applied at the same time. The order of rows in a batch does not matter for the result, because every field is judged by its own time (5.3).
+The inbox loop (section 2) looks for rows that are `new`, or `waiting` with `nextAttemptAt` in the past, at least once a second. Rows whose `occurredAt` is at most 30 s old go first (10.11). It takes a batch (assumed 100 rows) with `FOR UPDATE SKIP LOCKED`, so two worker processes never take the same row. Each row is applied in one transaction. Within it, a Postgres advisory lock on the record stops two events for the same record from being applied at the same time. A portal save (6.1) takes the same lock, so a save and an apply of one record never overlap. The order of rows in a batch does not matter for the result, because every field is judged by its own time (5.3).
 
 For one row:
 
@@ -240,7 +241,7 @@ Draft for review. All the numbers in 6.9 are assumptions of the author.
 
 One Postgres transaction (A8):
 
-1. `receivedAt` is the server time at the moment of the save (A6).
+1. The transaction first takes the advisory lock of the record, the same lock the apply loop uses (5.2). Only then is `receivedAt` read, from the clock of Postgres (`clock_timestamp()`), not from the clock of a portal app server (several app servers can have different clocks). Because the lock comes first, saves of one record are stamped in the order in which they get the lock, and a save never judges against a `field_version` row that another save is about to change (A6).
 2. Every field in `changedFields` is judged with the rule of 5.3, with source `portal`: the later time wins, and an exact tie with a Salesforce change is lost by the portal (A11). A field that loses gets a `history` row `superseded` and goes no further.
 3. A field that wins: the column is updated, `field_version` gets `eventTime = receivedAt`, `source = portal`, `actor = editedBy`, and `history` gets a row `applied` with `previousValueSeen`.
 4. If at least one field won, the winning fields are merged into the record's `pending` row of kind `edit` if there is one that is not in flight (10.4). Otherwise one `outbox` row is written: `operation` is `update` (or `create` for a new record), with only the winning fields and their values, `receivedAt`, the actor `editedBy`, and status `pending`.
@@ -251,7 +252,7 @@ If the transaction fails, nothing is saved. An edit can never exist without its 
 
 - **One sender at a time.** The outbound loop runs under a Postgres advisory lock. A second worker waits and takes over if the first stops. Reason: a rate limit kept per process would add up to more than 90/s with two senders.
 - **One token bucket of 90/s** (A2). Every request to Salesforce takes a token: updates, creates, the lookups of 6.5 and the reconcile reads. Live sends take tokens first. What is left goes to the lookups and the reconcile job (split: O3).
-- **Order.** Rows are taken by `receivedAt`. Only one call per record is in flight. The next row of the same record waits for the answer, because two calls for one record sent together can swap in Salesforce. A row for a record whose create is still `pending` or `unknown` waits too (it needs the Salesforce ID). Different records go in parallel, up to 100 calls in flight (6.9). One record is limited to one call at a time, so a record with many pending rows drains at about 1 / reply time (about 3 calls/s); merging (section 10) matters most for such records.
+- **Order.** Rows are taken by `receivedAt`. Only one call per record is in flight. The next row of the same record waits for the answer, because two calls for one record sent together can swap in Salesforce. A row for a record whose create is still `pending` or `unknown` waits too (it needs the Salesforce ID). **A row that refers to another record waits for it too.** A contact's `customer` value is a portal ID. At send time it is translated into the Salesforce ID with `id_map`. If the customer has no Salesforce ID yet (its create is `pending`, in flight or `unknown`), the contact row waits. If the customer's row is `failed`, the contact row keeps waiting and is counted as an alarm (11.4 b). Example: the portal creates customer C at 10:00:00 and contact K (customer C) at 10:00:01. C is sent at 10:00:01.2 and the reply comes at 10:00:01.5, so `id_map` has C. K is sent at 10:00:01.5 or later, with the Salesforce ID of C. Different records go in parallel, up to 100 calls in flight (6.9). One record is limited to one call at a time, so a record with many pending rows drains at about 1 / reply time (about 3 calls/s); merging (section 10) matters most for such records.
 - **Merging.** A record has at most one `pending` row of kind `edit`. New edits are merged into it when they are saved (6.1, 10.4). A row that is in flight is never changed.
 - **Live first.** Rows whose newest edit is at most 30 s old go before older rows (10.5).
 - **On success (2xx).** The row becomes `sent` with `sentAt`. For a create, the ID in the reply goes into `id_map` in the same transaction. `lastSalesforceValue` and `lastSalesforceTime` of the sent fields are updated as in 6.7.
@@ -368,6 +369,7 @@ One contact. P is a portal value and S a Salesforce value. `sent` is `sentAt`, t
 | 6 | Salesforce API is down. Portal sets P at 10:00:00, row stays `pending`. Salesforce set S at 10:00:05, and its webhook reaches us only at 10:20:00. | S | S | Salesforce is later. The row is still `pending`, so it is `cancelled` and P is never sent. |
 | 7 | User A sets phone A at 10:00:00 and user B sets phone B at 10:00:02, same field. | B | B | A7: the later one wins and both stay in `history`. If A's row was already sent, B's row follows as a second call, in order (6.2). If both are `pending`, they may be merged (section 10). |
 | 8 | Salesforce set S at 10:00:06 and we have stored it. Portal saves P with `receivedAt` 10:00:04 (the clocks differ). | S | S | At save (6.1) P is earlier than the stored S, so P is `superseded` and no row is written for that field. |
+| 9 | Users A and B save the same phone. A presses save at 10:00:00.100, B at 10:00:00.200. A gets the record lock at 10:00:00.101 and stamps `receivedAt` .101. B waits for the lock, gets it at .130 after A has committed, and stamps .131. | B | B | B is the later save and wins, and A stays in `history`. Because the lock comes before the time is read (6.1), B judges against A's result. Without the lock, both could read the old value and the one that commits last would silently replace the other. |
 
 A row of the `outbox` can hold several fields. Each field is handled on its own: in scenario 5, the phone can be cancelled while the city in the same row is still sent.
 
@@ -590,6 +592,21 @@ The scan fits one quiet hour only if one request returns at least 35 records (5,
 4. Live rows go first, the backlog uses the rest (10.5).
 5. When the backlog and the repair lane are empty, the system is in its normal state again.
 
+### 10.11 Late webhooks after an outage, and the inbound side (proposed)
+
+Section 10 so far covered what we send. The inbox can also get a burst: the brief says the webhooks of the outage "may never arrive", but they may also arrive late, all at once. Worst case, all 1,944,000 Salesforce edits of the outage (10.3) arrive after the recovery.
+
+The 100/s limit is only for our calls to Salesforce. Applying inbox rows only costs Postgres. With 4 appliers at about 100 rows/s each (5.6) we apply about 400 rows/s.
+
+| Case | Calculation | Time |
+|------|-------------|------|
+| No lanes: the burst is applied oldest first, and fresh webhooks wait behind it | 1,944,000 / 400 | 4,860 s = **81 min** for a fresh webhook to be applied |
+| Lanes: rows with `occurredAt` at most 30 s old go first. Fresh Salesforce traffic is 90/s at the peak, so the burst gets 400 - 90 = 310/s | 1,944,000 / 310 | 6,271 s = **104.5 min** for the burst, and a few seconds for a fresh webhook |
+
+**Rule (proposed):** the apply loop (5.2) takes `new` rows whose `occurredAt` is at most 30 s old first, then the others. This is the inbound twin of 10.5. The order of rows does not change the result (8.2). The rows made by the reconcile job (10.6) have an old `occurredAt` and so go in the second group.
+
+If Salesforce does not resend anything, this case does not happen, and the reconcile job of 10.6 finds the changes instead.
+
 ## 11. Metrics and when we call someone
 
 Draft for review. Three metrics, each checked every 10 s. "Call" means the person on duty is called. All the values below are assumptions of the author's design, to be tuned with real traffic. How the call is sent is out of scope.
@@ -616,7 +633,7 @@ Shown on the dashboard, no call: the number of backlog rows, the drain ETA, toke
 
 Call when any of these holds:
 
-- the oldest `new` row in `inbox` is older than **60 s** for 1 minute (the apply loop is stuck or too slow, 5.6);
+- the oldest `new` row in `inbox` whose `occurredAt` is at most 30 s old (the live group of 10.11) is older than **60 s** for 1 minute (the apply loop is stuck or too slow, 5.6). While a burst of late webhooks is applied, the other rows are not counted by age: the call is made if their number has not gone down in **10 minutes**;
 - a row has been `waiting` for more than **15 minutes**, or more than **1,000** rows are `waiting` (5.5);
 - the endpoint answers 5xx to webhooks for more than **1 minute** (the insert fails, 5.1).
 
@@ -625,7 +642,7 @@ Call when any of these holds:
 | # | Condition | Call at | Where it comes from |
 |---|-----------|---------|---------------------|
 | a | A duplicate record: the reconcile job finds a record made by `sync-service` that is not in `id_map` | at once | 6.5 step 7. We cannot delete Salesforce records, so it stays until a person acts. |
-| b | An `outbox` row is `failed` (Salesforce refused the data) | older than 15 min | 6.4. The two sides differ for that field. |
+| b | An `outbox` row is `failed` (Salesforce refused the data), or a row waits for a `failed` row (6.2) | older than 15 min | 6.4. The two sides differ for that field. |
 | c | A create is `unknown` while the sender is up | older than 10 min | 6.5. The lookup runs after 30 s, so 10 min means it did not resolve. |
 | d | **Clock difference.** For each echo we matched (5.2), take `occurredAt` minus the middle of our call (between `sentAt` and the reply). The median over 5 min. | absolute value above **2 s** | A12. Normal is close to 0 (about the time a call takes). The 2 s is the same as in 6.6. If it is reached, an allowance for the difference has to be added to the ordering rule. |
 | e | **Loop alarm**: one field has more than 10 applied changes in 1 minute | at once | 9.4 |
@@ -647,6 +664,7 @@ A silent mistake that none of these conditions shows, for example a wrong match 
 
 ### 12.2 Left out by the author's choice
 
+- **The first load (A17).** `id_map` and `field_version` for the 5,000,000 existing records are assumed to be given. How the existing records of the two systems are matched is not designed.
 - **Who is allowed to send a webhook.** The endpoint checks the shape of a payload (5.1), not who sent it. A way to check the sender has to be added before real use. Not designed here, because the brief does not say what Salesforce offers.
 - **Who is allowed to edit in the portal.** `editedBy` is taken as given.
 - **The `owner` field.** It is treated as a plain value. How a portal user maps to a Salesforce user is not designed (assumption).
@@ -682,4 +700,5 @@ A silent mistake that none of these conditions shows, for example a wrong match 
 | Is there one fixed integration user? | The echo check cannot use `changedBy`. | A5 |
 | Does Salesforce change the values we send? | The create lookup and the echo match fail. | O8 |
 | Does Salesforce resend a webhook after an error, and for which errors? | Missed webhooks cannot be reduced to the outage gap. | 5.1 |
+| How are the existing records of the two systems matched at go-live? | We cannot build `id_map`, and nothing starts. | A17 |
 | What is the real peak, and how often is the same record edited (k)? | The drain times of 10.8 change. | A1, A16 |
