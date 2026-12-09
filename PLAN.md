@@ -86,6 +86,11 @@ Riskiest subproblems (first guess, to be confirmed in step 3): same-field confli
   - Rejected: compare with our stored current value (a newer portal edit not yet in Salesforce looks like a Salesforce change, and the old value overwrites it); ignore full records (real changes are lost, and "ignore" is not a behaviour).
   - Found in review: this fixed an error in the first A3 text, which used the stored current value. Cost: field_version rows grow, live data about 5.6 GB instead of 4.2 GB.
   - Open (DESIGN.md O7): when `lastSalesforceValue` changes.
+- Our write overwrites a newer Salesforce edit (step 5, closes O6): when a Salesforce change wins over a portal change, a still-pending portal field is taken out of the outbox; a portal change already sent gets a correction write with the winning Salesforce value (DESIGN.md 6.6).
+  - Rejected: read before every write (at the 60/s portal peak that adds 60 reads, 120/s in all, above the 90/s cap); do nothing and wait for reconcile (the sides stay different for long).
+  - Why (author): both sides are equal again a few seconds later.
+  - Added by Claude: the correction is only sent if `sentAt` is not more than 2 s before the Salesforce `occurredAt`; otherwise every Salesforce edit after a portal edit would cause a useless correction. A correction can be overwritten the same way, and the rule applies again.
+  - Still open: O7 (when `lastSalesforceValue` changes); the author has not answered yet.
 - Step 2 decisions are all made. Next: write DESIGN.md section 1 from them.
 
 ## Notes carried to later sections (author's instructions)

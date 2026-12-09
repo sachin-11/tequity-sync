@@ -31,7 +31,7 @@ assumption made by the author, not a fact about Salesforce. "If wrong" says what
 |---|------------|--------|----------|
 | A6 | Time decides. Webhook: `occurredAt`. Portal edit: `receivedAt`, the server time at which the edit is saved, stamped in the same Postgres transaction as the save (never when the worker sends it). | Both sides must be compared by one thing. A version number cannot be compared with a Salesforce time. Stamping at save time keeps an edit made before an outage older than a Salesforce edit made during it. | If the two clocks differ, an older edit can beat a newer one inside that gap. See open point O2. |
 | A7 | Two portal users, same field: the later `receivedAt` is the current value, both edits stay in history, only the current value is sent. The earlier user's edit is overwritten, and the field is flagged on the next read so they can see it. | It follows from A6: one current value plus history. A version check that rejects the second save would need an "expected old value" in the portal API, which the brief does not give. | If users must never lose an edit silently, the portal API has to carry the old value and reject stale saves. |
-| A11 | If a Salesforce edit and a portal edit have exactly the same time, Salesforce wins. The rule is fixed, so both systems end with the same value. | If the portal value won a tie, we would write it to Salesforce and overwrite a Salesforce user's edit. If Salesforce wins, we only update the portal and nothing is sent back. The brief does not say Salesforce is the master. This is the author's choice. | Any fixed rule keeps both sides equal. Only which side wins would change. Comparing edit IDs was rejected: a portal edit ID and a Salesforce `eventId` cannot be compared with each other. |
+| A11 | If a Salesforce edit and a portal edit have exactly the same time, Salesforce wins. The rule is fixed, so both systems end with the same value. | If the portal value won a tie, we would write it to Salesforce and overwrite a Salesforce user's edit. If Salesforce wins, we update the portal; a correction write goes back only when our own write had already reached Salesforce (6.6). The brief does not say Salesforce is the master. This is the author's choice. | Any fixed rule keeps both sides equal. Only which side wins would change. Comparing edit IDs was rejected: a portal edit ID and a Salesforce `eventId` cannot be compared with each other. |
 | A12 | Edits are compared by their raw times: the later time wins, and an exact tie goes to Salesforce (A11). There is no allowance for a difference between the two clocks. We assume both servers are kept in time by NTP, so the difference is small. The difference is watched as a metric (section 11). | A fixed allowance (for example 2 s added to Salesforce times) would be a guess without evidence, and it would make a really newer edit lose. A "tie window" was also rejected: it is not transitive (a ties with b, b ties with c, but a does not tie with c). | Two edits closer in time than the clock difference can be put in the wrong order. The bigger the difference, the more edits are affected. If the metric shows a large difference, an allowance has to be added. |
 | A13 | A webhook for a record we do not know is a create only if its `changedFields` lists every field of that object (3 for a customer, 6 for a contact, blank ones included). | The webhook has no create or update flag in the brief. This is the only way to tell a create from an update that arrived before its create. | If a create lists only its non-blank fields, it looks like an update of an unknown record. It then waits until the limits in section 5 fire, and the reconcile read fetches the record. |
 
@@ -50,8 +50,7 @@ Note on A7: "send only the current value" applies to edits not yet sent. An edit
 ### Open points (not decided, not claimed to work)
 
 - **O1. Fallback for A4.** The idea of a full compare scan in a quiet hour does not fit: about 14 h at 100 req/s. It would only work if one request can read many records, which the brief does not say. To settle in section 10.
-- **O6. Our write can overwrite a newer Salesforce edit.** We cannot see Salesforce's current value before we send a portal edit, and Salesforce applies a write when it receives it. Example: Salesforce edit at 10:00:05, portal edit at 10:00:00, and we send the portal edit at 10:00:08 before the 10:00:05 webhook has reached us. Salesforce now holds the portal value. When the webhook arrives our rule says Salesforce wins and the portal takes the Salesforce value, but Salesforce itself holds the portal value, so the two sides differ. Not decided. To settle in section 7.
-- **O7. When `lastSalesforceValue` changes.** Draft by Claude, not decided: (a) on every webhook value for that field, even when that change lost the ordering, because it tells us what Salesforce holds; (b) when a write of ours to Salesforce is confirmed, because its echo is dropped (A5). O6 shows it can still be wrong: after our write overwrites a newer Salesforce edit, we believe Salesforce holds the value from the webhook while it holds ours. To settle in sections 5 and 7.
+- **O7. When `lastSalesforceValue` changes.** Draft by Claude, not decided: (a) on every webhook value for that field, even when that change lost the ordering, because it tells us what Salesforce holds; (b) when a write of ours to Salesforce is confirmed, because its echo is dropped (A5). It can still be wrong for a few seconds: after our write overwrites a newer Salesforce edit, we believe Salesforce holds the value from the webhook while it holds ours, until the correction write of 6.6 arrives. To settle in sections 5 and 7.
 - **O8. Lost-create matching assumes Salesforce stores values as we sent them.** If Salesforce changes a value (for example the format of a phone number), the lookup in 6.5 finds no match and the create is sent again: a duplicate. Not in the brief. The safety net in 6.5 (step 7) would call a person.
 - **O3. Sharing the 30/s.** The 30 req/s left after live traffic is shared by the backlog drain and the reconcile job. The split is not decided (section 10).
 - **O4. Echo hole.** If Salesforce automation changes another field because of our write, that webhook may also say `changedBy = sync-service` and be dropped as an echo although it is a real change. Not in the brief whether this can happen. To test in section 9.
@@ -119,7 +118,7 @@ All tables are in the one Postgres database (A8).
 | `history` | One row per field change, including changes that lost (A6, A7). Never updated, never deleted. | see below |
 | `id_map` | `portalId <-> salesforceId` (A9). | `portalId`, `salesforceId`, `objectType`. Both IDs are unique. |
 | `inbox` | Webhooks as received, one row each. | `eventId` (unique), `salesforceId`, `objectType`, `changedFields` (with values), `occurredAt`, `changedBy`, `storedAt`, `status` (`new`, `waiting`, `applied`, `ignored`), `waitingSince`, `nextAttemptAt`, `appliedAt` |
-| `outbox` | Calls waiting to go to Salesforce. | `outboxId`, `portalId`, `objectType`, `operation` (`create` or `update`), `changedFields` (with values), `receivedAt`, `actor`, `status` (`pending`, `sent`, `unknown`, `failed`), `attempts`, `attemptedAt`, `nextAttemptAt`, `sentAt`, `lastError` |
+| `outbox` | Calls waiting to go to Salesforce. | `outboxId`, `portalId`, `objectType`, `operation` (`create` or `update`), `kind` (`edit` or `correction`, 6.6), `changedFields` (with values), `receivedAt`, `actor`, `status` (`pending`, `sent`, `unknown`, `failed`, `cancelled`), `attempts`, `attemptedAt`, `nextAttemptAt`, `sentAt`, `lastError` |
 
 `status = unknown` is the lost-reply case of a create (A10).
 
@@ -182,7 +181,7 @@ For one row:
 5. **Each changed field is judged on its own** (5.3).
 6. Mark the row `applied` and commit. If anything fails, the transaction is rolled back, the row stays as it was, and it is tried again in the next pass.
 
-An applied Salesforce change never creates an `outbox` row. Nothing goes back to Salesforce.
+An applied Salesforce change creates no `outbox` row, with one exception: if it won against a portal change that was already sent, a correction write is added (6.6).
 
 ### 5.3 The ordering rule, per field
 
@@ -231,7 +230,7 @@ Endpoint ack, then up to 1 s until the worker polls, then one transaction. A tra
 
 ## 6. Outbound path (portal to Salesforce)
 
-Draft for review. Two parts are not decided and are marked **open**: 6.6 (O6) and 6.7 (O7).
+Draft for review. One part is not decided and is marked **open**: 6.7 (O7).
 
 ### 6.1 Portal save
 
@@ -282,13 +281,28 @@ Salesforce says "slow down". The work is not lost: the row stays `pending` on di
 
 Lookups use the same 90/s bucket and depend on A4 and A5.
 
-### 6.6 Our write overwrites a newer Salesforce edit (O6) — open
+### 6.6 Our write overwrites a newer Salesforce edit: the correction write
 
-The problem is written in O6. We cannot see the Salesforce value before we write, so a portal edit with an older time can overwrite a newer Salesforce edit before its webhook arrives. Then Salesforce holds the portal value, the portal takes the Salesforce value, and the two sides end different. Decision pending.
+**The problem.** We cannot see the Salesforce value before we write. Example: Salesforce edit at 10:00:05, portal edit at 10:00:00, and we send the portal edit at 10:00:08, before the 10:00:05 webhook has reached us. Salesforce now holds the portal value. When the webhook arrives, the rule says Salesforce wins (its time is later), and the portal takes the Salesforce value. Without a fix the two sides end different, with no error.
+
+**The rule (author's decision).** When a Salesforce change wins over a portal change for a field (5.3), look at the `outbox` row of that portal change:
+
+| State of the portal change | What happens |
+|----------------------------|--------------|
+| Still `pending` | The field is taken out of the outbox row. If the row has no fields left, it becomes `cancelled`. Nothing is sent. |
+| Already sent, and `sentAt` is not earlier than the Salesforce `occurredAt` minus 2 s | A **correction write** is added to the outbox: the winning Salesforce value, `kind = correction`, actor `sync-service`. It goes out like any other row (6.2). |
+| Already sent, and `sentAt` is more than 2 s before the Salesforce `occurredAt` | Nothing. Our write reached Salesforce before the Salesforce edit, so Salesforce holds its own value. |
+
+- `sentAt` is the time the call was started. The 2 s allows for the time a call takes to arrive (assumption). If it is too small, a correction is missed; if it is too large, an unneeded correction is sent, and that is harmless because the same value is written again.
+- If a call for that row is in flight, the apply transaction waits for the lock on the row, then sees `sent` and decides.
+- The portal change keeps its `history` row `applied`. It was the current value for a while.
+- A correction goes through the same 90/s bucket (6.2). The echo of the correction has `changedBy = sync-service` and is dropped (A5).
+- A correction can be overwritten in the same way by a newer Salesforce edit made while it is in flight. The same rule then applies again, and each round needs a new Salesforce edit, so it ends when the edits stop.
+- Result: both sides hold the same value a few seconds after the late webhook.
 
 ### 6.7 When `lastSalesforceValue` changes (O7) — open
 
-Draft, to be settled together with 6.6:
+Draft, not yet decided by the author. The correction write of 6.6 keeps a wrong value short-lived, but does not remove the question:
 
 - when a webhook brings a value for the field, even if that change lost the ordering (5.3);
 - when our write for that field gets a 2xx (6.2).
