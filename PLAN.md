@@ -75,6 +75,10 @@ Riskiest subproblems (first guess, to be confirmed in step 3): same-field confli
 - History holes settled (author): store `previousValueSeen` (value we had when applying) instead of `oldValue`; a losing edit stays in history with outcome `superseded`; each row has two times (event time and stored time).
   - Rejected: compute the old value at read time. Every read needs a window query, and the result is derived, not the real record.
   - Added by Claude: `eventKey` (event or edit ID plus field, unique) so a duplicate cannot create a second history row.
+- Tie-break (step 5): if a Salesforce edit and a portal edit have exactly the same time, Salesforce wins (DESIGN.md A11).
+  - Rejected: portal wins on a tie (we would overwrite a Salesforce user's edit); ordering by edit ID (portal edit ID and Salesforce `eventId` cannot be compared).
+  - Why (author): the rule is fixed, so both systems end equal. With Salesforce winning, we only update the portal and nothing goes back. The brief does not call Salesforce the master; this is a choice.
+  - Hole found in review (DESIGN.md O6): an older portal edit sent before a newer Salesforce webhook arrives overwrites it in Salesforce, and the two sides end different. To settle in section 7.
 - Step 2 decisions are all made. Next: write DESIGN.md section 1 from them.
 
 ## Notes carried to later sections (author's instructions)
