@@ -1,6 +1,6 @@
 # Two-way sync: Salesforce and the finance/CS portal (Postgres)
 
-Status: work in progress. Sections 1 to 5 are written (section 5 is a draft for review).
+Status: work in progress. Sections 1 to 6 are written (section 5 reviewed by the author; section 6 is a draft with two open parts).
 
 ## 1. Assumptions and questions
 
@@ -52,6 +52,7 @@ Note on A7: "send only the current value" applies to edits not yet sent. An edit
 - **O1. Fallback for A4.** The idea of a full compare scan in a quiet hour does not fit: about 14 h at 100 req/s. It would only work if one request can read many records, which the brief does not say. To settle in section 10.
 - **O6. Our write can overwrite a newer Salesforce edit.** We cannot see Salesforce's current value before we send a portal edit, and Salesforce applies a write when it receives it. Example: Salesforce edit at 10:00:05, portal edit at 10:00:00, and we send the portal edit at 10:00:08 before the 10:00:05 webhook has reached us. Salesforce now holds the portal value. When the webhook arrives our rule says Salesforce wins and the portal takes the Salesforce value, but Salesforce itself holds the portal value, so the two sides differ. Not decided. To settle in section 7.
 - **O7. When `lastSalesforceValue` changes.** Draft by Claude, not decided: (a) on every webhook value for that field, even when that change lost the ordering, because it tells us what Salesforce holds; (b) when a write of ours to Salesforce is confirmed, because its echo is dropped (A5). O6 shows it can still be wrong: after our write overwrites a newer Salesforce edit, we believe Salesforce holds the value from the webhook while it holds ours. To settle in sections 5 and 7.
+- **O8. Lost-create matching assumes Salesforce stores values as we sent them.** If Salesforce changes a value (for example the format of a phone number), the lookup in 6.5 finds no match and the create is sent again: a duplicate. Not in the brief. The safety net in 6.5 (step 7) would call a person.
 - **O3. Sharing the 30/s.** The 30 req/s left after live traffic is shared by the backlog drain and the reconcile job. The split is not decided (section 10).
 - **O4. Echo hole.** If Salesforce automation changes another field because of our write, that webhook may also say `changedBy = sync-service` and be dropped as an echo although it is a real change. Not in the brief whether this can happen. To test in section 9.
 - **O5. Matching after a lost create (A10).** Two `unknown` creates with identical fields in the same time window cannot be told apart by fields. One found record could be linked to the wrong portal ID, and later updates of the two portal records would go to the wrong Salesforce records. Rule to write in section 6: one found record is linked to at most one `unknown` row, taken in the order the creates were attempted (not proven correct). Whether the webhook of a created record can help match it (it carries the Salesforce ID and `changedBy = sync-service`) is to be checked in section 9.
@@ -118,7 +119,7 @@ All tables are in the one Postgres database (A8).
 | `history` | One row per field change, including changes that lost (A6, A7). Never updated, never deleted. | see below |
 | `id_map` | `portalId <-> salesforceId` (A9). | `portalId`, `salesforceId`, `objectType`. Both IDs are unique. |
 | `inbox` | Webhooks as received, one row each. | `eventId` (unique), `salesforceId`, `objectType`, `changedFields` (with values), `occurredAt`, `changedBy`, `storedAt`, `status` (`new`, `waiting`, `applied`, `ignored`), `waitingSince`, `nextAttemptAt`, `appliedAt` |
-| `outbox` | Calls waiting to go to Salesforce. | `outboxId`, `portalId`, `objectType`, `operation` (`create` or `update`), `changedFields` (with values), `receivedAt`, `actor`, `status` (`pending`, `sent`, `unknown`), `attempts`, `nextAttemptAt` |
+| `outbox` | Calls waiting to go to Salesforce. | `outboxId`, `portalId`, `objectType`, `operation` (`create` or `update`), `changedFields` (with values), `receivedAt`, `actor`, `status` (`pending`, `sent`, `unknown`, `failed`), `attempts`, `attemptedAt`, `nextAttemptAt`, `sentAt`, `lastError` |
 
 `status = unknown` is the lost-reply case of a create (A10).
 
@@ -227,3 +228,83 @@ All of these numbers are the author's assumptions, not from the brief.
 ### 5.6 Time budget on our side
 
 Endpoint ack, then up to 1 s until the worker polls, then one transaction. A transaction of a few statements is assumed to take about 10 ms, so one applier handles about 100 rows/s. The Salesforce peak is 90 events/s (A1), so we run 4 appliers for room. The time Salesforce takes to deliver a webhook is not ours and not in the brief. There was no load test (out of scope); these are estimates.
+
+## 6. Outbound path (portal to Salesforce)
+
+Draft for review. Two parts are not decided and are marked **open**: 6.6 (O6) and 6.7 (O7).
+
+### 6.1 Portal save
+
+One Postgres transaction (A8):
+
+1. `receivedAt` is the server time at the moment of the save (A6).
+2. Every field in `changedFields` is judged with the rule of 5.3, with source `portal`: the later time wins, and an exact tie with a Salesforce change is lost by the portal (A11). A field that loses gets a `history` row `superseded` and goes no further.
+3. A field that wins: the column is updated, `field_version` gets `eventTime = receivedAt`, `source = portal`, `actor = editedBy`, and `history` gets a row `applied` with `previousValueSeen`.
+4. If at least one field won, one `outbox` row is written: `operation` is `update` (or `create` for a new record), with only the winning fields and their values, `receivedAt`, the actor `editedBy`, and status `pending`.
+
+If the transaction fails, nothing is saved. An edit can never exist without its outbox row. Two portal users on one field: A7.
+
+### 6.2 The sender
+
+- **One sender at a time.** The outbound loop runs under a Postgres advisory lock. A second worker waits and takes over if the first stops. Reason: a rate limit kept per process would add up to more than 90/s with two senders.
+- **One token bucket of 90/s** (A2). Every request to Salesforce takes a token: updates, creates, the lookups of 6.5 and the reconcile reads. Live sends take tokens first. What is left goes to the lookups and the reconcile job (split: O3).
+- **Order.** Rows are taken by `receivedAt`. Only one call per record is in flight. The next row of the same record waits for the answer, because two calls for one record sent together can swap in Salesforce. A row for a record whose create is still `pending` or `unknown` waits too (it needs the Salesforce ID). Different records go in parallel, up to 20 calls in flight (assumption).
+- **Merging.** Several `pending` rows of one record can be merged before sending. That is in section 10 and touches only rows that are still `pending`.
+- **On success (2xx).** The row becomes `sent` with `sentAt`. For a create, the ID in the reply goes into `id_map` in the same transaction. `lastSalesforceValue` of the sent fields is updated (O7).
+
+### 6.3 The 429 rule
+
+Salesforce says "slow down". The work is not lost: the row stays `pending` on disk.
+
+1. Stop all sending for the time Salesforce asks for. If the answer gives no time, stop for 1 s. (That the answer may carry a wait time is an assumption; the brief only says to slow down when told.)
+2. Restart at half the rate (45/s) and raise it by 5/s every second without a 429, until 90/s again.
+3. The 429 request itself counted against the 100/s limit. That is what the 10/s kept free in A2 is for.
+4. Rows that got the 429 are not failures. `attempts` is not counted against them.
+
+### 6.4 Other errors
+
+| Situation | Update | Create |
+|-----------|--------|--------|
+| No reply, timeout, connection lost, or 5xx | Back to `pending`, tried again after 1 s, 2 s, 4 s and so on, at most 60 s. A repeat is safe: the same value written again changes nothing. | `unknown`, see 6.5. Never repeated blindly. |
+| 4xx other than 429 (Salesforce refuses the data) | `failed`, `lastError` kept, a person is called. Not repeated. The portal keeps its value, so the two sides differ until a person acts. | Same. |
+| 5 failures in a row within 10 s | Salesforce is treated as down. Sending stops, one probe call every 10 s, and sending starts again when a probe works. Rows stay `pending` on disk. More in section 10. | Same. |
+| Login rejected | Out of scope (Salesforce login). Sending stops and a person is called. | Same. |
+
+### 6.5 Create with a lost reply (A10)
+
+1. A create gets no reply. The row becomes `unknown` and `attemptedAt` is kept.
+2. Nothing else is sent for that record, and no retry is made.
+3. At least 30 s after `attemptedAt` (so a slow create has time to land; assumption), the worker asks Salesforce for records of that object type created by `sync-service` since `attemptedAt` minus 60 s (assumption). One lookup serves all `unknown` rows of that object type.
+4. Each `unknown` row, in the order of `attemptedAt`, is matched to a found record that has the same values in all its fields and is not yet in `id_map`. A found record is linked to at most one row (O5). A match writes `id_map` and the row becomes `sent`.
+5. No match: the row becomes `pending` and the create is sent again.
+6. If Salesforce cannot be reached, the row stays `unknown`. Still no blind retry.
+7. Safety net: if the reconcile job finds a record created by `sync-service` that is not in `id_map`, a person is called. It means a duplicate was made.
+
+Lookups use the same 90/s bucket and depend on A4 and A5.
+
+### 6.6 Our write overwrites a newer Salesforce edit (O6) — open
+
+The problem is written in O6. We cannot see the Salesforce value before we write, so a portal edit with an older time can overwrite a newer Salesforce edit before its webhook arrives. Then Salesforce holds the portal value, the portal takes the Salesforce value, and the two sides end different. Decision pending.
+
+### 6.7 When `lastSalesforceValue` changes (O7) — open
+
+Draft, to be settled together with 6.6:
+
+- when a webhook brings a value for the field, even if that change lost the ordering (5.3);
+- when our write for that field gets a 2xx (6.2).
+
+### 6.8 Time budget
+
+Poll at most 1 s, then send at once if a token is free. At the portal peak of 60/s there are 30 tokens left, so rows do not queue. Only a 429 pause (6.3) or an outage (section 10) makes a row wait longer than a few seconds, and then the 30 s target can be missed. That is the case in which "worst case while both are up" does not hold, and it is shown by the metrics of section 11.
+
+### 6.9 Numbers in this section (assumptions, none from the brief)
+
+| Number | Value |
+|--------|-------|
+| Calls in flight | 20 |
+| Pause after a 429 without a given time | 1 s |
+| Restart rate after a 429 | 45/s, +5/s every second |
+| Backoff for an update | 1 s, doubling, at most 60 s |
+| Outage detection | 5 failures in a row within 10 s, then one probe every 10 s |
+| Wait before the lookup of a lost create | 30 s |
+| Lookup window before `attemptedAt` | 60 s |
