@@ -1,0 +1,75 @@
+# Plan: Tequity Round 1, two-way sync
+
+Deadline: 9 Dec 2026, 5:57 PM IST. Target: submit by 5:00 PM.
+Work one step at a time. Each decision is made by the author, then committed.
+
+| Step | What | Output |
+|------|------|--------|
+| 0 | Setup: `git init`, empty DESIGN.md. Do not use /clear; keep the ~/.claude/projects .jsonl files | repo ready |
+| 1 | Understand requirements | shared understanding, no decisions |
+| 2 | Assumptions | DESIGN.md section 1; peak edits/s, portal rate, quiet hour, payload shape, query-after-outage |
+| 3 | Systems and build order | sections 2, 3; one service or two; riskiest first |
+| 4 | Data stored | section 4, incl. 5M record sizing |
+| 5 | Paths and rules | sections 5 to 9; each rule tested with timestamped scenarios; portal edit time and actor |
+| 6 | Outage, metrics, scope | sections 10 to 12; backlog = peak rate x 21,600 s; drain = backlog / (100 - normal traffic), in minutes |
+| 7 | Strict interviewer review | list of holes, fixes |
+| 8 | Optional code (only if doc is solid by about 4:00 PM) | TypeScript demo with fake Salesforce |
+| 9 | Walkthrough practice and submit | 10-minute talk, checklist done |
+
+Riskiest subproblems (first guess, to be confirmed in step 3): same-field conflict ordering, outage drain, loop prevention.
+
+## Decisions (made by the author)
+- Peak edit rate (assumption, not from the brief): option B. 150 edits/s total = 60 portal + 90 Salesforce. Quiet hour 5/s.
+  - Rejected: option A (20 portal / 30 SF), too low to be convincing.
+  - Consequence: if the peak lasts the whole 6 h outage, backlog = 60 x 21,600 = 1,296,000 calls; drain at 100 - 60 = 40/s takes 32,400 s = 540 min (9 h). The design must handle this (for example by merging several pending edits of one record into one call).
+  - Why: B stresses the design. The drain does not close on its own (540 min > 6 h outage), so the design has to fix it. A would hide the problem.
+  - Author's own words (summary): A shows no real problem. B is deliberately aggressive so the design is stress-tested. The number is an assumption, not from the brief.
+  - Worst case used: peak lasts the whole 6 h outage (path 1). Peak-for-a-few-hours was not chosen.
+- Webhook payload shape (assumption, brief only names `changedFields`): changed fields only, not the full record.
+  - Rejected: full record. An old value from one side could overwrite the other side's newer edit. Example: portal changes phone, Salesforce changes email; sending the full record would bring the old email back.
+  - Why: conflicts are decided per field. Merging pending edits of one record is also easy: union of changed fields, keep the latest value per field.
+  - Weakness (author's own): if one event is missed, that field can stay out of sync. Needs a "modified since" reconcile after an outage. Whether Salesforce allows that query is NOT given in the brief, so it is an open assumption.
+  - Still to write: behaviour when the other shape arrives (a full record). Plan: compare with the stored current values and treat only differing fields as changed.
+- Query changed records after outage (assumption, NOT given in the brief): yes, Salesforce supports a "modified since" query.
+  - Rejected: assume no query. Then only a full scan could find missed changes: 5,000,000 / 100 per s = 50,000 s = about 14 h of the whole budget.
+  - Why: after an outage we look only at records changed in the gap and apply the diff of missed webhooks. No field stays out of sync for good. The reconcile job shares the 100 req/s limit.
+  - Backup if the assumption is wrong (author's): periodic full-compare scan in a quiet hour.
+  - Open hole (found in review, not yet fixed): the backup does not fit. A full scan is about 14 h at 100 req/s, so it cannot run in one quiet hour, and it would use the whole budget. It only works if one request can read many records (not given in the brief). To settle in section 10.
+- Requests/s we run at: 90/s, 10/s kept free for retries and 429 responses (option 2).
+  - Rejected: full 100/s. The first retry would push us over the limit, and the brief counts retries.
+  - Consequence: drain = 90 - 60 = 30/s, so 1,296,000 / 30 = 43,200 s = 720 min (12 h), longer than option 1 (540 min).
+  - Why: staying under the limit matters more than speed. Merging pending edits per record should shrink the backlog; by how much is NOT yet calculated (needs the records-per-edit assumption in section 10).
+  - Open: the 30/s left over is shared by the drain and the reconcile job. Split to be decided in section 10.
+- Riskiest part: A, same-field conflict ordering.
+  - Rejected: B (outage drain), C (loop prevention).
+  - Why: the brief gives no time field for portal edits, so the ordering field must be chosen by the author. If it is wrong, data goes bad silently and is found late. The duplicate, out-of-order and loop rules all rest on this ordering rule, so it is built and tested first.
+- Ordering field (decides which edit is current): time. Webhook = `occurredAt`; portal save = server time `receivedAt`, the moment the edit reaches our server.
+  - Rejected: portal version number. It only orders edits inside the portal and cannot be compared with Salesforce time.
+  - Why: both sides must be compared by one thing, and that thing is time.
+  - Author's risks: the two clocks can differ (skew); `receivedAt` can be later than the real edit time.
+  - To write in section 5: skew rule, tie-break rule, and a timestamped test for each scenario.
+  - Rule added in review: stamp `receivedAt` inside the same Postgres transaction that saves the edit, never when the worker sends it to Salesforce. Otherwise an edit made before the outage could get a time after it, and win wrongly.
+- Two portal users on the same field: last write wins by `receivedAt`. Both edits are saved; the later one becomes the current value, the earlier one stays in history. We send Salesforce only the current value.
+  - Rejected: version check that rejects the second save. It needs an "expected old value" in the portal API, which the brief does not give (extra assumption).
+  - Why: it follows directly from the ordering rule: time decides, one current value plus history.
+  - Weakness (author's own): the earlier user's edit is overwritten without warning. Mitigation: on the next read the field shows that someone else changed it before, and history keeps both edits. (Visual UI is out of scope, so this is a data flag, not a screen.)
+  - Note: "send only the current value" holds for edits not yet sent. An edit already sent to Salesforce stays sent; the later edit follows as a second call.
+- Still open: portal actor.
+
+## Notes carried to later sections (author's instructions)
+- Section 10, merge: write the assumption "edits in 6 hours land on few unique records, because people change the same record again and again". State that the benefit of merging depends on it, and that in the worst case (all different records) merging saves nothing.
+- Section 10: split of the 30/s between drain and reconcile job.
+- Section 6: on a 429, drop below 90/s at once and keep pending calls on disk.
+- Section 5: behaviour when a full record arrives instead of changed fields.
+
+## Progress
+- [ ] Step 0
+- [ ] Step 1
+- [ ] Step 2
+- [ ] Step 3
+- [ ] Step 4
+- [ ] Step 5
+- [ ] Step 6
+- [ ] Step 7
+- [ ] Step 8
+- [ ] Step 9
