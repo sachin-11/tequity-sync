@@ -68,6 +68,10 @@ Riskiest subproblems (first guess, to be confirmed in step 3): same-field confli
   - Rejected: blind retry and fix duplicates later. We cannot delete Salesforce records (out of scope), so a duplicate stays for ever.
   - Depends on A4 and A5. Extra queries count against 90/s.
   - Hole found in review (DESIGN.md O5): two unknown creates with identical fields cannot be told apart, so a record may be linked to the wrong portal ID.
+- History (step 4): one row per field change: `recordId, field, oldValue, newValue, who, when, source`.
+  - Rejected: a full snapshot of the record per edit. It can carry another field's old value, and it does not fit the field-level ordering rule and A3.
+  - Why: ordering and A3 work per field, so history works per field. All values of one field and their times are visible directly; edits to different fields are separate rows, so nothing is overwritten.
+  - Holes found in review, to settle before writing section 4: (1) an older event that loses must still be in history (a lost change is a lost edit), so a row needs a flag for "applied" or "superseded"; (2) `oldValue` is wrong if an older event arrives late and fits between two rows already stored; (3) `when` needs two times: when the edit happened (`occurredAt` / `receivedAt`) and when we stored it.
 - Step 2 decisions are all made. Next: write DESIGN.md section 1 from them.
 
 ## Notes carried to later sections (author's instructions)
