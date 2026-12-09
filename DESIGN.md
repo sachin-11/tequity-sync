@@ -1,6 +1,6 @@
 # Two-way sync: Salesforce and the finance/CS portal (Postgres)
 
-Status: work in progress. Sections 1 to 9 are written. Section 5 was reviewed by the author; sections 6 to 9 are drafts for review.
+Status: work in progress. Sections 1 to 10 are written. Section 5 was reviewed by the author; sections 6 to 10 are drafts for review.
 
 ## 1. Assumptions and questions
 
@@ -35,6 +35,8 @@ assumption made by the author, not a fact about Salesforce. "If wrong" says what
 | A12 | Edits are compared by their raw times: the later time wins, and an exact tie goes to Salesforce (A11). There is no allowance for a difference between the two clocks. We assume both servers are kept in time by NTP, so the difference is small. The difference is watched as a metric (section 11). | A fixed allowance (for example 2 s added to Salesforce times) would be a guess without evidence, and it would make a really newer edit lose. A "tie window" was also rejected: it is not transitive (a ties with b, b ties with c, but a does not tie with c). | Two edits closer in time than the clock difference can be put in the wrong order. The bigger the difference, the more edits are affected. If the metric shows a large difference, an allowance has to be added. |
 | A13 | A webhook for a record we do not know is a create only if its `changedFields` lists every field of that object (3 for a customer, 6 for a contact, blank ones included). | The webhook has no create or update flag in the brief. This is the only way to tell a create from an update that arrived before its create. | If a create lists only its non-blank fields, it looks like an update of an unknown record. It then waits until the limits in section 5 fire, and the reconcile read fetches the record. |
 | A14 | A duplicated webhook has the same `eventId` as the original. | The brief says webhooks may be duplicated and gives an `eventId`; we take it as the key for that. | If a duplicate came with a new `eventId`, the unique key would not stop it. Applying it again still changes nothing: same field, same time, same value is `superseded` (5.3). The cost is one extra `history` row (8.1). |
+| A15 | One Salesforce query for records modified since a given time returns up to N = 200 records per request, each with all its fields and a last-modified time. | Needed for the reconcile job (10.6) and for the fallback scan (10.9). The brief does not say how many records a request can return. N is the author's assumption, to be confirmed. | The cost of both is per request. If N is 1, the reconcile job after an outage takes hours and the scan does not fit a quiet hour. See 10.8 and 10.9. |
+| A16 | In an outage, the pending edits of the portal (and the missed edits of Salesforce) hit on average k = 3 edits per record that is edited at all. The author's reason: people change the same record again and again. | Merging pending edits of one record into one call (10.4) only saves what is repeated. k = 3 is the headline number of 10.8; the table there shows other values. To be confirmed by the author. | If every edit is on a different record (k = 1), merging saves nothing and the drain takes 725 min (10.8). |
 
 Note on A7: "send only the current value" applies to edits not yet sent. An edit already sent stays sent, and the later edit follows as a second call.
 
@@ -241,7 +243,7 @@ One Postgres transaction (A8):
 1. `receivedAt` is the server time at the moment of the save (A6).
 2. Every field in `changedFields` is judged with the rule of 5.3, with source `portal`: the later time wins, and an exact tie with a Salesforce change is lost by the portal (A11). A field that loses gets a `history` row `superseded` and goes no further.
 3. A field that wins: the column is updated, `field_version` gets `eventTime = receivedAt`, `source = portal`, `actor = editedBy`, and `history` gets a row `applied` with `previousValueSeen`.
-4. If at least one field won, one `outbox` row is written: `operation` is `update` (or `create` for a new record), with only the winning fields and their values, `receivedAt`, the actor `editedBy`, and status `pending`.
+4. If at least one field won, the winning fields are merged into the record's `pending` row of kind `edit` if there is one that is not in flight (10.4). Otherwise one `outbox` row is written: `operation` is `update` (or `create` for a new record), with only the winning fields and their values, `receivedAt`, the actor `editedBy`, and status `pending`.
 
 If the transaction fails, nothing is saved. An edit can never exist without its outbox row. Two portal users on one field: A7.
 
@@ -250,7 +252,8 @@ If the transaction fails, nothing is saved. An edit can never exist without its 
 - **One sender at a time.** The outbound loop runs under a Postgres advisory lock. A second worker waits and takes over if the first stops. Reason: a rate limit kept per process would add up to more than 90/s with two senders.
 - **One token bucket of 90/s** (A2). Every request to Salesforce takes a token: updates, creates, the lookups of 6.5 and the reconcile reads. Live sends take tokens first. What is left goes to the lookups and the reconcile job (split: O3).
 - **Order.** Rows are taken by `receivedAt`. Only one call per record is in flight. The next row of the same record waits for the answer, because two calls for one record sent together can swap in Salesforce. A row for a record whose create is still `pending` or `unknown` waits too (it needs the Salesforce ID). Different records go in parallel, up to 100 calls in flight (6.9). One record is limited to one call at a time, so a record with many pending rows drains at about 1 / reply time (about 3 calls/s); merging (section 10) matters most for such records.
-- **Merging.** Several `pending` rows of one record can be merged before sending. That is in section 10 and touches only rows that are still `pending`.
+- **Merging.** A record has at most one `pending` row of kind `edit`. New edits are merged into it when they are saved (6.1, 10.4). A row that is in flight is never changed.
+- **Live first.** Rows whose newest edit is at most 30 s old go before older rows (10.5).
 - **On success (2xx).** The row becomes `sent` with `sentAt`. For a create, the ID in the reply goes into `id_map` in the same transaction. `lastSalesforceValue` and `lastSalesforceTime` of the sent fields are updated as in 6.7.
 
 ### 6.3 The 429 rule
@@ -462,3 +465,127 @@ For a webhook with `changedBy = sync-service` whose `recordId` is not in `id_map
 ### 9.4 Backstop
 
 A loop alarm (section 11): if one field receives more than 10 applied changes within 1 minute, a person is called. The numbers are assumptions. It is a backstop in case something that is not described here keeps the traffic going.
+
+## 10. Six-hour outage: on disk, drain, arithmetic
+
+Draft for review. Three parts are the author's rules (merge idea, assumption k, run rate 90/s). Two are proposals by Claude and are marked **proposed**: 10.5 (live first) and 10.7 (split of the 30/s, O3). The numbers N (A15) and k (A16) are assumptions to be confirmed.
+
+### 10.1 What happens
+
+Salesforce's API is down for 6 h (21,600 s).
+
+- The portal keeps working. It does not need Salesforce to save an edit (A8). Edits pile up in the `outbox`.
+- Webhooks from Salesforce made during the outage may never arrive. What does arrive is stored and applied as usual. What does not arrive is found afterwards by the reconcile job (10.6).
+- The sender notices the outage by 5 failures in a row within 10 s (6.4), stops sending, and probes once every 10 s. Over 6 h that is 2,160 probes.
+- Salesforce users see old portal values until the catch-up is done. Portal users see everything, including the Salesforce changes that did arrive.
+
+### 10.2 What is on disk, and a restart
+
+Everything that must not be lost is a row in Postgres: `outbox`, `inbox`, `history`, `id_map`, `field_version`. The sender keeps nothing only in memory except the token bucket and the 429 slow-down state.
+
+Restart of the sender or the machine at any time:
+
+| State of a row at the kill | After the restart |
+|---------------------------|-------------------|
+| `pending`, not sent | Still `pending`. It goes out as normal. |
+| An update that was in flight (reply not seen) | Still `pending`, because it is marked `sent` only after the reply. It is sent again, which is safe (6.4). |
+| A create that was in flight | Before a create is sent, `attemptedAt` is saved in the database. On restart, a create with `attemptedAt` set and no reply is changed to `unknown`, and 6.5 and 9.3 decide. It is not sent again blindly. |
+| Token bucket and slow-down state | Lost. The sender restarts at 45/s and raises by 5/s every second to 90/s (6.3). |
+
+The endpoint keeps no state. It can be restarted at any time.
+
+### 10.3 The arithmetic: inputs
+
+| Input | Value | Source |
+|-------|-------|--------|
+| Outage | 6 h = 21,600 s | brief |
+| Portal edits at peak | 60/s | A1 |
+| We send at most | 90/s | A2 |
+| Spare after live traffic | 90 - 60 = 30/s | A1, A2 |
+| Edits in the outage, no merge | 60 x 21,600 = 1,296,000 rows, one call each | |
+| Salesforce edits that may be missed, worst case | 90 x 21,600 = 1,944,000 | A1 |
+
+Peak is assumed to last the whole outage (A1). That is the worst case, not the usual one.
+
+### 10.4 Merging pending edits
+
+A record has at most one `pending` row of kind `edit`. When a portal edit is saved and the record already has such a row that is not in flight, the winning fields are merged into it, in the same transaction: for each field the newest value is kept, and the row's `receivedAt` is that of the newest edit. If no such row exists, a new row is written. A row in flight is never changed; the next edit gets a new row, and goes after it (6.2).
+
+Nothing is lost by merging. `history` already has every edit with its time (6.1). Salesforce only needs the final value. A merged create takes the new field values too.
+
+**What merging saves depends on how many edits fall on the same record (A16).** If k is the average number of edits per edited record, the number of rows is `1,296,000 / k`. In the worst case, every edit is on a different record (k = 1), and merging saves nothing.
+
+### 10.5 Live first, backlog second (proposed)
+
+The 30 s target holds "while both are up". After the outage both are up, so an edit made now must reach Salesforce within 30 s even though a backlog of hours is waiting. If rows were sent in the order of arrival only, a fresh edit would wait behind the whole backlog: up to 720 min.
+
+So there are two kinds of row, by the age of the newest edit in the row:
+
+- **live**: age 30 s or less;
+- **backlog**: older.
+
+Each second the sender spends its 90 tokens in this order: live rows, then the repair lane (10.7), then backlog rows, oldest first. Live traffic is 60/s at the peak, so live rows go out at once and the backlog uses what is left. Because a record has one pending row, a fresh edit to a record that is waiting in the backlog is merged into that row, which then counts as live and goes at once. Per-record order is kept (10.4, 6.2).
+
+If live traffic grows past 80/s, the repair lane and the backlog are squeezed out. That is the same sensitivity as in A1.
+
+### 10.6 The reconcile job
+
+It finds Salesforce changes whose webhook never arrived (A4, A15).
+
+1. The start time is when the sender went into the outage state, minus 5 minutes (assumption). It runs when a probe works again.
+2. It asks Salesforce for the records of both types modified since then. Each answer has up to N records (A15), each with its fields and last-modified time.
+3. Each record becomes one synthetic row in the `inbox`: `eventId` = `reconcile:<recordId>:<last-modified time>` (unique, so a repeat is harmless), `occurredAt` = the last-modified time, all fields, `changedBy` empty.
+4. The normal apply loop takes it (5.2). It is a full record (A3), so only fields that differ from `lastSalesforceValue` count as changed, and each is judged by the ordering rule. Our own writes made after the outage are the same as `lastSalesforceValue` (6.7), so they do not show up as changes.
+
+Limit: the last-modified time is for the whole record. A field that was changed earlier gets that later time. So a portal edit made between the real time and the last-modified time can lose when it should have won. This is a known limit and is in section 12.
+
+### 10.7 Sharing the spare 30/s (O3, proposed)
+
+Three things want the spare tokens: the backlog, the reconcile job, and the lookups of lost creates (6.5).
+
+**Proposed rule:** reconcile and lookups form one **repair lane**. The repair lane goes before the backlog and may use at most 10/s. The backlog gets the rest: at least 20/s, and the full 30/s as soon as the repair lane has nothing to do.
+
+Why: the repair job is small if N is large (see below), and the sooner it is done, the sooner every missed change is applied. A fixed split (for example 25 and 5) would keep tokens unused after the repair is done. Repair first with a cap keeps the backlog moving and wastes nothing.
+
+### 10.8 Drain time, in minutes
+
+Backlog rows = `1,296,000 / k`. Reconcile requests = `(1,944,000 / k) / N`. Repair time = reconcile requests / 10 per second. While repair runs, the backlog gets 20/s, after that 30/s.
+
+N = 200 (A15):
+
+| k | Rows | Reconcile requests | Repair time | Backlog time | **Total** |
+|---|------|--------------------|-------------|--------------|-----------|
+| 1 (no saving) | 1,296,000 | 9,720 | 972 s = 16.2 min | (1,296,000 - 19,440) / 30 = 42,552 s = 709.2 min | **725.4 min** |
+| 3 (headline) | 432,000 | 3,240 | 324 s = 5.4 min | (432,000 - 6,480) / 30 = 14,184 s = 236.4 min | **241.8 min** |
+| 10 | 129,600 | 972 | 97.2 s = 1.6 min | (129,600 - 1,944) / 30 = 4,255 s = 70.9 min | **72.5 min** |
+
+The headline: at the portal peak for 6 h, with k = 3, the backlog is gone about **242 min (4 h)** after the API is back. With k = 1 it is 725 min (12 h), longer than the outage itself.
+
+Other cases:
+
+- **N = 1** (no batch), k = 3: reconcile needs 648,000 requests; at 10/s that is 64,800 s = 1,080 min (18 h). The backlog (432,000 rows at 20/s = 21,600 s = 360 min) is done long before. The reconcile job decides the total.
+- **Outage in a quiet hour:** portal 2/s (40% of the 5/s, assumption). Rows 2 x 21,600 = 43,200, spare 88/s, drain 43,200 / 88 = 491 s = **8.2 min**.
+
+How long a Salesforce user waits for the last edit of the outage: the backlog is served oldest first, so the oldest edit waits about 6 h + the time until its turn, and the last edit of the backlog about 6 h + the total above. These are not covered by the 30 s target. The target holds only for live rows (10.5).
+
+### 10.9 The fallback scan (O1)
+
+The idea of a periodic full compare, in case A4 is wrong or a webhook is lost outside an outage: read all 5,000,000 records through the query and compare every field with `lastSalesforceValue`, as in 10.6.
+
+In a quiet hour the spare is 90 - 2 = 88/s. At most 40/s are used for the scan (assumption): 40 x 3,600 = 144,000 requests per hour.
+
+| N | Requests for 5,000,000 records | Quiet hours (nights) to cover all |
+|---|--------------------------------|-----------------------------------|
+| 200 | 25,000 | 1 (a few minutes of the hour) |
+| 16 | 312,500 | 3 |
+| 1 | 5,000,000 | 35 |
+
+The scan fits one quiet hour only if one request returns at least 35 records (5,000,000 / 144,000). With N = 1 it needs 35 nights. So the fallback depends on N (A15), which is not in the brief. If N is small, the scan is run in slices over several nights, and a lost change can stay unseen for as long as that cycle.
+
+### 10.10 Order of events when the API is back
+
+1. A probe works. The sender leaves the outage state. The rate restarts at 45/s and rises by 5/s per second (6.3).
+2. Creates with status `unknown` are looked up (6.5). This is part of the repair lane.
+3. The reconcile job starts (10.6), in the repair lane.
+4. Live rows go first, the backlog uses the rest (10.5).
+5. When the backlog and the repair lane are empty, the system is in its normal state again.
